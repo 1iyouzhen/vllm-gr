@@ -233,6 +233,7 @@ def _merge_chunk_kernel(
 @triton.jit
 def _finalize_kernel(
     keys,
+    final_keys,
     partial_max,
     partial_sum,
     local_marginal,
@@ -252,7 +253,9 @@ def _finalize_kernel(
     NEED_VERIFY: tl.constexpr,
     SCAN_BLOCK: tl.constexpr,
     OUTPUT_BLOCK: tl.constexpr,
+    MERGE_BLOCK: tl.constexpr,
 ):
+    """Fuse final key selection, normalization, and exact repair detection."""
     row = tl.program_id(0)
     tile_offsets = tl.arange(0, SCAN_BLOCK)
     tile_valid = tile_offsets < tile_count
@@ -273,7 +276,14 @@ def _finalize_kernel(
 
     ranks = tl.arange(0, OUTPUT_BLOCK)
     selected = ranks < top_k
-    key = tl.load(keys + row * key_stride + ranks, mask=selected, other=_MAX_I64)
+    offsets = tl.arange(0, MERGE_BLOCK)
+    candidates = tl.load(keys + row * key_stride + offsets, offsets < key_stride, other=_MAX_I64)
+    if OUTPUT_BLOCK == 1:
+        key = tl.min(candidates, axis=0)
+    else:
+        key = ~tl.topk(~candidates, OUTPUT_BLOCK)
+    # Exact repair and sliced callers consume these keys after this launch.
+    tl.store(final_keys + row * top_k + ranks, key, selected)
     tokens = (key & 0x00000000FFFFFFFF).to(tl.int32)
     scores = unpack_score(key)
     valid = selected & has_mass & (tokens >= 0) & (scores > -float("inf")) & (scores < float("inf"))
@@ -1248,30 +1258,26 @@ def finish(
     # so ``merge_keys`` has exactly ``chunk_count * chunk_width`` columns.
     chunk_width = merge_chunk_width(top_k)
     chunk_stride = chunk_count * chunk_width
-    _merge_chunk_kernel[(rows, chunk_count)](
-        scratch.local_keys,
-        scratch.merge_keys,
-        candidates,
-        candidates,
-        chunk_stride,
-        BLOCK=MERGE_CHUNK,
-        SELECT_BLOCK=triton.next_power_of_2(chunk_width),
-        STORE_BLOCK=chunk_width,
-        num_warps=8,
-    )
-    final_block = triton.next_power_of_2(chunk_stride)
-    _merge_chunk_kernel[(rows, 1)](
-        scratch.merge_keys,
-        scratch.final_keys,
-        chunk_stride,
-        chunk_stride,
-        top_k,
-        BLOCK=final_block,
-        SELECT_BLOCK=triton.next_power_of_2(top_k),
-        STORE_BLOCK=top_k,
-        num_warps=8,
-    )
+    if chunk_count > 1:
+        _merge_chunk_kernel[(rows, chunk_count)](
+            scratch.local_keys,
+            scratch.merge_keys,
+            candidates,
+            candidates,
+            chunk_stride,
+            BLOCK=MERGE_CHUNK,
+            SELECT_BLOCK=triton.next_power_of_2(chunk_width),
+            STORE_BLOCK=chunk_width,
+            num_warps=8,
+        )
+        final_input = scratch.merge_keys
+        final_stride = chunk_stride
+    else:
+        # No inter-CTA reduction is needed for a single candidate chunk.
+        final_input = scratch.local_keys
+        final_stride = candidates
     _finalize_kernel[(rows,)](
+        final_input,
         scratch.final_keys,
         scratch.partial_max,
         scratch.partial_sum,
@@ -1285,12 +1291,13 @@ def finish(
         tiles,
         tiles,
         tiles,
-        top_k,
+        final_stride,
         out_token_ids.stride(0),
         top_k,
         NEED_VERIFY=verify,
         SCAN_BLOCK=triton.next_power_of_2(tiles),
         OUTPUT_BLOCK=triton.next_power_of_2(top_k),
+        MERGE_BLOCK=triton.next_power_of_2(max(final_stride, top_k)),
         num_warps=8,
     )
     if verify and repair_logits is None and not allow_unrepaired:
