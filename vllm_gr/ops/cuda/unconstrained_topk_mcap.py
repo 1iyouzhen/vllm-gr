@@ -40,6 +40,13 @@ LOCAL_KEEP_MAX = DEFAULT_DEPLOYMENT.topk_keep
 MERGE_CHUNK = 1024
 
 _MAX_I64 = tl.constexpr(0x7FFFFFFFFFFFFFFF)
+# Sentinel emitted by pack_score_index(..., valid=False): sort_key(-inf)=0x7F800000
+# in the high 32 bits and 0xFFFFFFFF in the low 32 bits. Every valid lane has a
+# strictly smaller packed key (finite or -inf with flat < 2**31 < 0xFFFFFFFF).
+_INVALID_PACKED_KEY = tl.constexpr(0x7F800000FFFFFFFF)
+# Upper bound on per-tile retention width for the peeled-min path in
+# _local_keys_kernel; wider keeps fall back to the bitonic tl.topk network.
+_PEEL_KEEP_MAX = 8
 
 # FlashInfer Top-K is used only for calls with at most this many rows; larger
 # batches keep the i64 pipeline.
@@ -100,6 +107,7 @@ def _local_keys_kernel(
     NEED_MARGINAL: tl.constexpr,
     I32_SELECT: tl.constexpr,
     LANE_BITS: tl.constexpr,
+    PEEL_KEEP: tl.constexpr = 0,
 ):
     """Logsumexp statistics plus the retained keys of one vocabulary tile."""
 
@@ -111,7 +119,14 @@ def _local_keys_kernel(
     # relative to the slice while the packed key keeps the global index.
     local = flat - tile_offset * BLOCK
     valid = (flat < vocab_size) & (local < slice_size)
-    values = tl.load(logits + row * logits_stride + local, mask=valid, other=-float("inf"))
+    # Streaming load: evicting logits first preserves L2 residency for
+    # partial_max/sum, local_keys, and active KV cache across rows.
+    values = tl.load(
+        logits + row * logits_stride + local,
+        mask=valid,
+        other=-float("inf"),
+        eviction_policy="evict_first",
+    )
     values = values.to(tl.float32)
     temperature_index = tl.where(temperature_count == 1, 0, row)
     temperature = tl.load(temperatures + temperature_index)
@@ -177,6 +192,26 @@ def _local_keys_kernel(
             tile_flag + row * tile_flag_stride + tile,
             (last_in == first_out).to(tl.int8),
         )
+    elif PEEL_KEEP > 0:
+        # For small retention caps (e.g. keep=8 on BLOCK=1024), peeling
+        # PEEL_KEEP (+1 marginal) scalar min reductions avoids Triton's full
+        # 1024-wide int64 bitonic Top-K network and its heavy register pressure.
+        # Every valid lane carries a distinct global token index in its low 32
+        # bits and is strictly smaller than _INVALID_PACKED_KEY, so masking
+        # ``(cur == best) & (best < _INVALID_PACKED_KEY)`` removes strictly one
+        # valid lane per step and matches full Top-K bit-for-bit even on partial
+        # or all-invalid tiles.
+        cur = packed
+        key_base = local_keys + row * keep_stride + tile * keep_width
+        for idx in tl.static_range(PEEL_KEEP):
+            best = tl.min(cur, axis=0)
+            tl.store(key_base + idx, best)
+            cur = tl.where((cur == best) & (best < _INVALID_PACKED_KEY), _MAX_I64, cur)
+        if NEED_MARGINAL:
+            marginal = tl.min(cur, axis=0)
+        else:
+            marginal = tl.full((), _MAX_I64, tl.int64)
+        tl.store(tile_flag + row * tile_flag_stride + tile, 0)
     else:
         # Complementing reverses the signed order, so a descending Top-K of the
         # complement is an ascending Top-K of the original packed keys.
@@ -869,7 +904,12 @@ def _flash_stats_kernel(
     offsets = tl.arange(0, BLOCK)
     flat = tile * BLOCK + offsets
     valid = flat < vocab_size
-    values = tl.load(logits + row * logits_stride + flat, mask=valid, other=-float("inf"))
+    values = tl.load(
+        logits + row * logits_stride + flat,
+        mask=valid,
+        other=-float("inf"),
+        eviction_policy="evict_first",
+    )
     values = values.to(tl.float32)
     temperature_index = tl.where(temperature_count == 1, 0, row)
     temperature = tl.load(temperatures + temperature_index)
@@ -1163,6 +1203,8 @@ def _launch_local_slice(
     )
     mode = scratch.select
     slice_tiles = -(-slice_size // LOCAL_TILE_SIZE)
+    i32_select = mode == "i32"
+    peel_keep = keep if (not i32_select and 1 <= keep <= _PEEL_KEEP_MAX) else 0
     _local_keys_kernel[(rows, slice_tiles)](
         logits,
         temperatures,
@@ -1183,10 +1225,11 @@ def _launch_local_slice(
         BLOCK=LOCAL_TILE_SIZE,
         KEEP_BLOCK=keep_block,
         NEED_MARGINAL=need_marginal,
-        I32_SELECT=mode == "i32",
+        I32_SELECT=i32_select,
         LANE_BITS=(LOCAL_TILE_SIZE - 1).bit_length(),
-        # 4 warps measured fastest: the in-block bitonic network is
-        # register-bound, so more warps per CTA only lower occupancy.
+        PEEL_KEEP=peel_keep,
+        # 4 warps balances register occupancy for both the bitonic and peeled
+        # paths on BLOCK=1024 tiles.
         num_warps=4,
     )
 

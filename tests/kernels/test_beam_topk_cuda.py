@@ -1111,3 +1111,31 @@ def test_flash_stats_kernel_stores_one_zero_and_sanitizes_nonfinite() -> None:
     assert sanitized[1, 0].item() == -float("inf") and sanitized[1, 1].item() == -float("inf")
     finite = torch.isfinite(logits)
     assert torch.equal(sanitized[finite], logits[finite])
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("vocab_size,top_k", [(1027, 8), (2051, 32), (176384, 128)])
+def test_mcap_peeled_min_matches_legacy_for_partial_and_invalid_tiles(
+    vocab_size: int, top_k: int
+) -> None:
+    """Peeled-min local selection must match legacy bit-for-bit on partial/invalid tiles."""
+    generator = torch.Generator().manual_seed(2026)
+    logits = torch.randn((4, vocab_size), generator=generator, dtype=torch.bfloat16).cuda()
+    # Row 0: all -inf/NaN; Row 1: only 3 valid lanes in the partial last tile;
+    # Row 2: tied +/-0.0; Row 3: concentrated winners forcing repair.
+    logits[0].fill_(-float("inf"))
+    logits[0, 0] = float("nan")
+    logits[1].fill_(-float("inf"))
+    logits[1, -3:] = torch.tensor([1.0, 2.0, 1.0], dtype=torch.bfloat16, device="cuda")
+    logits[2].zero_()
+    logits[2, :16] = -0.0
+    logits[3, : min(2 * top_k, vocab_size)] = 25.0
+    temperatures = torch.tensor([1.0, 0.75, 0.0, 1.0], dtype=torch.float32, device="cuda")
+
+    (ref_ids, ref_lp, ref_valid, ref_counts), (new_ids, new_lp, new_valid, new_counts) = _run_both(
+        logits, temperatures, top_k, select="i64"
+    )
+    assert torch.equal(new_ids, ref_ids)
+    assert torch.equal(new_lp, ref_lp)
+    assert torch.equal(new_valid, ref_valid)
+    assert torch.equal(new_counts, ref_counts)
