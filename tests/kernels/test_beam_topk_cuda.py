@@ -63,6 +63,46 @@ def _run_both(
     return outputs
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize("vocab_size,top_k", [(2049, 3), (131073, 33)])
+def test_mcap_final_merge_replay_changes_repair_state(vocab_size: int, top_k: int) -> None:
+    """Single/multi-chunk finalization must publish fresh repair state on replay."""
+    torch.manual_seed(914)
+    logits = torch.randn((3, vocab_size), device="cuda")
+    temperatures = torch.tensor([0.0, 0.75, 1.0], device="cuda")
+    scratch = allocate_mcap_topk_scratch(3, vocab_size, top_k, logits.device)
+    legacy = allocate_unconstrained_topk_scratch(3, vocab_size, top_k, logits.device)
+
+    def allocate_outputs() -> tuple[torch.Tensor, ...]:
+        return (
+            torch.empty((3, top_k), dtype=torch.int32, device="cuda"),
+            torch.empty((3, top_k), dtype=torch.float32, device="cuda"),
+            torch.empty((3, top_k), dtype=torch.bool, device="cuda"),
+            torch.empty(3, dtype=torch.int32, device="cuda"),
+        )
+
+    actual, expected = allocate_outputs(), allocate_outputs()
+    unconstrained_topk_mcap_out(logits, temperatures, top_k, scratch, *actual)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unconstrained_topk_mcap_out(logits, temperatures, top_k, scratch, *actual)
+    for hot in (True, False, True):
+        logits.normal_()
+        logits[0].fill_(-float("inf"))
+        logits[2].fill_(-100.0)
+        logits[2, torch.arange(top_k, device="cuda") * LOCAL_TILE_SIZE] = 100.0
+        if hot:
+            logits[1, : 2 * top_k] = 100.0
+        graph.replay()
+        unconstrained_topk_out(logits, temperatures, top_k, legacy, *expected)
+        for result, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result, reference, atol=0, rtol=0)
+        if hot and scratch.keep < top_k:
+            assert scratch.repair_flag[1].item() == 1
+        assert scratch.repair_flag[2].item() == 0
+
+
 def _oracle(
     logits: torch.Tensor, temperatures: torch.Tensor, top_k: int
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]:
