@@ -47,6 +47,14 @@ _INVALID_PACKED_KEY = tl.constexpr(0x7F800000FFFFFFFF)
 # Upper bound on per-tile retention width for the peeled-min path in
 # _local_keys_kernel; wider keeps fall back to the bitonic tl.topk network.
 _PEEL_KEEP_MAX = 8
+# Segment width (elements) for interleaved vocabulary tiling on monolithic
+# full-vocabulary scans when repair is active (keep < top_k, tiles >= 16).
+# Matching LOCAL_KEEP_MAX (=8, 16B = 128-bit vector load in bf16/fp16) ensures
+# any contiguous hot Semantic ID cluster up to tiles * 8 tokens puts at most
+# keep=8 elements into any single tile (0% repair rate), while the tile-major
+# launch grid keeps adjacent tiles of the same row resident together in L2.
+_INTERLEAVE_SEG = 8
+_INTERLEAVE_MIN_TILES = 16
 
 # FlashInfer Top-K is used only for calls with at most this many rows; larger
 # batches keep the i64 pipeline.
@@ -102,19 +110,26 @@ def _local_keys_kernel(
     tile_flag_stride,
     tile_offset,
     slice_size,
+    tile_count,
     BLOCK: tl.constexpr,
     KEEP_BLOCK: tl.constexpr,
     NEED_MARGINAL: tl.constexpr,
     I32_SELECT: tl.constexpr,
     LANE_BITS: tl.constexpr,
     PEEL_KEEP: tl.constexpr = 0,
+    INTERLEAVE_SEG: tl.constexpr = 0,
 ):
     """Logsumexp statistics plus the retained keys of one vocabulary tile."""
 
-    row = tl.program_id(0)
-    tile = tile_offset + tl.program_id(1)
+    tile = tile_offset + tl.program_id(0)
+    row = tl.program_id(1)
     offsets = tl.arange(0, BLOCK)
-    flat = tile * BLOCK + offsets
+    if INTERLEAVE_SEG > 0:
+        flat = ((offsets // INTERLEAVE_SEG) * tile_count + tile) * INTERLEAVE_SEG + (
+            offsets % INTERLEAVE_SEG
+        )
+    else:
+        flat = tile * BLOCK + offsets
     # ``logits`` may be one vocabulary slice of the full row, so addressing is
     # relative to the slice while the packed key keeps the global index.
     local = flat - tile_offset * BLOCK
@@ -160,7 +175,12 @@ def _local_keys_kernel(
         surrogate = ((prefix << LANE_BITS) | offsets).to(tl.int32)
         ranked = ~tl.topk(~surrogate, KEEP_BLOCK)
         lanes = ranked & ((1 << LANE_BITS) - 1)
-        selected_flat = tile * BLOCK + lanes
+        if INTERLEAVE_SEG > 0:
+            selected_flat = ((lanes // INTERLEAVE_SEG) * tile_count + tile) * INTERLEAVE_SEG + (
+                lanes % INTERLEAVE_SEG
+            )
+        else:
+            selected_flat = tile * BLOCK + lanes
         selected_local = selected_flat - tile_offset * BLOCK
         selected_valid = (
             (selected_flat < vocab_size) & (selected_local < slice_size) & (selected_local >= 0)
@@ -382,6 +402,7 @@ def _repair_row_kernel(
     TOPK_BLOCK: tl.constexpr,
     SCAN_BLOCK: tl.constexpr,
     OUTPUT_BLOCK: tl.constexpr,
+    INTERLEAVE_SEG: tl.constexpr = 0,
 ):
     """Recompute the exact Top-K for flagged rows, folding tile by tile."""
 
@@ -398,12 +419,18 @@ def _repair_row_kernel(
         # Retained entries that belong to a flagged tile are superseded by that
         # tile's full Top-K below; dropping them first keeps the union disjoint
         # (packed keys are unique, so duplicates would steal output slots).
-        key_tile = ((running & 0x00000000FFFFFFFF) // BLOCK).to(tl.int32)
-        key_tile = tl.where((key_tile >= 0) & (key_tile < tile_count), key_tile, 0)
+        running_tokens = (running & 0x00000000FFFFFFFF).to(tl.int32)
+        if INTERLEAVE_SEG > 0:
+            key_tile = (running_tokens // INTERLEAVE_SEG) % tile_count
+        else:
+            key_tile = running_tokens // BLOCK
+        key_tile = tl.where(
+            (running_tokens >= 0) & (key_tile >= 0) & (key_tile < tile_count), key_tile, 0
+        )
         superseded = (
             tl.load(
                 tile_flag + row * tile_flag_stride + key_tile,
-                mask=lanes < top_k,
+                mask=(lanes < top_k) & (running_tokens >= 0),
                 other=0,
             )
             != 0
@@ -415,7 +442,12 @@ def _repair_row_kernel(
         for tile in range(0, tile_count):
             if tl.load(tile_flag + row * tile_flag_stride + tile) != 0:
                 offsets = tl.arange(0, BLOCK)
-                flat = tile * BLOCK + offsets
+                if INTERLEAVE_SEG > 0:
+                    flat = ((offsets // INTERLEAVE_SEG) * tile_count + tile) * INTERLEAVE_SEG + (
+                        offsets % INTERLEAVE_SEG
+                    )
+                else:
+                    flat = tile * BLOCK + offsets
                 valid = flat < vocab_size
                 values = tl.load(
                     logits + row * logits_stride + flat, mask=valid, other=-float("inf")
@@ -1140,6 +1172,8 @@ def unconstrained_topk_mcap_out(
         if flash_result is not None:
             return flash_result
 
+    tiles, keep, _, _ = mcap_topk_tiling(vocab_size, top_k, scratch.keep_limit)
+    interleave_seg = _resolved_interleave_seg(tiles, keep, top_k)
     _launch_local_slice(
         rows,
         logits,
@@ -1148,6 +1182,7 @@ def unconstrained_topk_mcap_out(
         scratch,
         tile_offset=0,
         slice_size=vocab_size,
+        interleave_seg=interleave_seg,
     )
     return finish(
         rows,
@@ -1159,7 +1194,14 @@ def unconstrained_topk_mcap_out(
         out_valid_counts,
         repair_logits=logits,
         temperatures=temperatures,
+        _interleave_seg=interleave_seg,
     )
+
+
+def _resolved_interleave_seg(tiles: int, keep: int, top_k: int) -> int:
+    if _INTERLEAVE_SEG > 0 and keep < top_k and tiles >= _INTERLEAVE_MIN_TILES:
+        return _INTERLEAVE_SEG
+    return 0
 
 
 def _local_slice_plan(
@@ -1197,6 +1239,7 @@ def _launch_local_slice(
     *,
     tile_offset: int,
     slice_size: int,
+    interleave_seg: int = 0,
 ) -> None:
     tiles, keep, candidates, _, need_marginal, _, keep_block = _local_slice_plan(
         scratch.vocab_size, top_k, scratch
@@ -1205,7 +1248,7 @@ def _launch_local_slice(
     slice_tiles = -(-slice_size // LOCAL_TILE_SIZE)
     i32_select = mode == "i32"
     peel_keep = keep if (not i32_select and 1 <= keep <= _PEEL_KEEP_MAX) else 0
-    _local_keys_kernel[(rows, slice_tiles)](
+    _local_keys_kernel[(slice_tiles, rows)](
         logits,
         temperatures,
         scratch.local_keys,
@@ -1222,12 +1265,14 @@ def _launch_local_slice(
         tiles,
         tile_offset,
         slice_size,
+        tiles,
         BLOCK=LOCAL_TILE_SIZE,
         KEEP_BLOCK=keep_block,
         NEED_MARGINAL=need_marginal,
         I32_SELECT=i32_select,
         LANE_BITS=(LOCAL_TILE_SIZE - 1).bit_length(),
         PEEL_KEEP=peel_keep,
+        INTERLEAVE_SEG=interleave_seg,
         # 4 warps balances register occupancy for both the bitonic and peeled
         # paths on BLOCK=1024 tiles.
         num_warps=4,
@@ -1283,6 +1328,7 @@ def finish(
     repair_logits: torch.Tensor | None = None,
     temperatures: torch.Tensor | None = None,
     allow_unrepaired: bool = False,
+    _interleave_seg: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Merge the scanned slices and emit the candidates.
 
@@ -1379,6 +1425,7 @@ def finish(
             TOPK_BLOCK=topk_block,
             SCAN_BLOCK=triton.next_power_of_2(tiles),
             OUTPUT_BLOCK=topk_block,
+            INTERLEAVE_SEG=_interleave_seg,
             num_warps=4,
         )
     return out_token_ids, out_logprobs, out_valid_mask, out_valid_counts

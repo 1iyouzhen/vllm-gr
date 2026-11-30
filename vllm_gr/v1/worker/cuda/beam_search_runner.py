@@ -189,6 +189,7 @@ class BeamSearchRunner:
         self._refresh_kv_vec4(first.shape[4], first.shape[2], slot_off, aux_k_addr, aux_v_addr)
         self._session_reset: tuple[Any, ...] | None = None
         self._scratch_owner = scratch
+        self._end_event = torch.Event()
 
     def _refresh_kv_vec4(
         self, head_dim: int, num_heads: int, slot_off: int, aux_k_addr: int, aux_v_addr: int
@@ -483,11 +484,12 @@ class BeamSearchRunner:
         if self._closed:
             return
         stream = torch.cuda.current_stream(self.state.device)
-        if consumer_done is not None:
+        consumer_pending = consumer_done is not None and not consumer_done.query()
+        if consumer_pending:
             stream.wait_event(consumer_done)
-        done = torch.Event()
-        done.record(stream)
-        done.synchronize()
+        if consumer_pending or not stream.query():
+            self._end_event.record(stream)
+            self._end_event.synchronize()
         self.session.end_session()
         self._closed = True
 
@@ -772,6 +774,7 @@ class BeamBatchSearchRunner:
         self.workspace = first.workspace
         self.state_index = 0
         self.workspace_index = 0
+        self._end_event = torch.Event()
 
     @property
     def session(self) -> BeamSearchSession:
@@ -1071,11 +1074,12 @@ class BeamBatchSearchRunner:
         if self.closed:
             return
         stream = torch.cuda.current_stream(self.state.device)
-        if consumer_done is not None:
+        consumer_pending = consumer_done is not None and not consumer_done.query()
+        if consumer_pending:
             stream.wait_event(consumer_done)
-        done = torch.Event()
-        done.record(stream)
-        done.synchronize()
+        if consumer_pending or not stream.query():
+            self._end_event.record(stream)
+            self._end_event.synchronize()
         for runner in self.runners:
             if not runner._closed:
                 runner.session.end_session()
