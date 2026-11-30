@@ -166,16 +166,16 @@ def _select_kv_scatter_kernel(
 
 @triton.jit
 def _select_kv_scatter_vec4_kernel(
-    pool_k_ptrs,  # int64 [L]: per-layer key pool base byte addresses (8B aligned)
-    pool_v_ptrs,  # int64 [L]: per-layer value pool base byte addresses (8B aligned)
-    aux_k_addr,  # int64: aux key scratch base byte address (8B aligned)
-    aux_v_addr,  # int64: aux value scratch base byte address (8B aligned)
-    pool_slot_offset,  # byte offset of the active batch slot (8B aligned)
-    n,  # live beam count (<= pool width)
-    steps,  # reorder range = decode_step + 1
-    H: tl.constexpr,  # num_kv_heads
-    BLOCK_D_VEC: tl.constexpr,  # next_power_of_2(D // 4)
-    D_VEC,  # D // 4 (uint64 lanes)
+    pool_k_ptrs,
+    pool_v_ptrs,
+    aux_k_addr,
+    aux_v_addr,
+    pool_slot_offset,
+    n,
+    steps,
+    H: tl.constexpr,
+    BLOCK_D_VEC: tl.constexpr,
+    D_VEC,
     stride_pw_vec,
     stride_ph_vec,
     stride_ps_vec,
