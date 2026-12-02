@@ -13,7 +13,10 @@ import triton
 from vllm_gr.ops.cuda import beam_state as ops
 from vllm_gr.ops.cuda.beam_kv_reorder import (
     _select_kv_gather_kernel,
+    _select_kv_gather_vec4_kernel,
     _select_kv_scatter_kernel,
+    _select_kv_scatter_vec4_kernel,
+    can_use_vec4_kv_reorder,
 )
 from vllm_gr.ops.cuda.beam_selection import (
     _group_beam_outputs_kernel,
@@ -150,12 +153,31 @@ class BeamSearchRunner:
         self._next_sequence = workspace.next_sequence[workspace_index]
         self._kv_capacity = first.shape[3]
         self._kv_grid = (layers * width * first.shape[2],)
+        slot_off = session.slot * first.stride(0) * first.element_size()
+        aux_k_addr = aux.data_ptr()
+        aux_v_addr = context.aux_value_buf.data_ptr()
+        self._kv_pool_addrs = tuple(
+            t.data_ptr() for pool in context.pools for t in (pool.unshared_key, pool.unshared_value)
+        )
+        self._kv_pool_strides = first.stride()
+        self._kv_aux_strides = aux.stride()
+        self._kv_elem_size = (
+            first.element_size()
+            if aux.element_size() == first.element_size()
+            and context.aux_value_buf.element_size() == first.element_size()
+            and all(
+                p.unshared_key.element_size() == first.element_size()
+                and p.unshared_value.element_size() == first.element_size()
+                for p in context.pools
+            )
+            else 0
+        )
         self._kv_args = (
             context.pool_key_ptrs,
             context.pool_value_ptrs,
-            aux.data_ptr(),
-            context.aux_value_buf.data_ptr(),
-            session.slot * first.stride(0) * first.element_size(),
+            aux_k_addr,
+            aux_v_addr,
+            slot_off,
             width,
             self._state["num_decode_steps"],
         )
@@ -174,8 +196,56 @@ class BeamSearchRunner:
             execute=self._scratch["reorder"],
             DEVICE_STEPS=True,
         )
+        self._kv_vec4_kwargs: dict[str, Any] | None = None
+        self._refresh_kv_vec4(first.shape[4], first.shape[2], slot_off, aux_k_addr, aux_v_addr)
         self._session_reset: tuple[Any, ...] | None = None
         self._scratch_owner = scratch
+
+    def _refresh_kv_vec4(
+        self, head_dim: int, num_heads: int, slot_off: int, aux_k_addr: int, aux_v_addr: int
+    ) -> None:
+        if can_use_vec4_kv_reorder(
+            head_dim,
+            slot_off,
+            self._kv_pool_strides,
+            self._kv_aux_strides,
+            aux_k_addr,
+            aux_v_addr,
+            self._kv_pool_addrs,
+            element_size=self._kv_elem_size,
+        ):
+            d_vec = head_dim // 4
+            block_d_vec = triton.next_power_of_2(d_vec)
+            self._kv_vec4_kwargs = dict(
+                H=num_heads,
+                BLOCK_D_VEC=block_d_vec,
+                D_VEC=d_vec,
+                stride_pw_vec=self._kv_pool_strides[1] // 4,
+                stride_ph_vec=self._kv_pool_strides[2] // 4,
+                stride_ps_vec=self._kv_pool_strides[3] // 4,
+                stride_al_vec=self._kv_aux_strides[0] // 4,
+                stride_aw_vec=self._kv_aux_strides[1] // 4,
+                stride_ah_vec=self._kv_aux_strides[2] // 4,
+                stride_as_vec=self._kv_aux_strides[3] // 4,
+                active_mask=self._state["active_mask"],
+                execute=self._scratch["reorder"],
+                DEVICE_STEPS=True,
+                num_warps=1 if block_d_vec <= 32 else (2 if block_d_vec <= 64 else 4),
+            )
+        else:
+            self._kv_vec4_kwargs = None
+
+    def _reorder_kv(self) -> None:
+        if self._kv_vec4_kwargs is not None:
+            _select_kv_gather_vec4_kernel[self._kv_grid](
+                *self._kv_args, self._state["parent_ids"], **self._kv_vec4_kwargs
+            )
+            _select_kv_scatter_vec4_kernel[self._kv_grid](*self._kv_args, **self._kv_vec4_kwargs)
+        else:
+            _select_kv_gather_kernel[self._kv_grid](
+                *self._kv_args, self._state["parent_ids"], **self._kv_kwargs
+            )
+            _select_kv_scatter_kernel[self._kv_grid](*self._kv_args, **self._kv_kwargs)
 
     def rebind_session(self, session: BeamSearchSession) -> None:
         """Bind an admitted session after release, retaining fixed tensor views.
@@ -190,11 +260,13 @@ class BeamSearchRunner:
         if session.slot != self.session.slot:
             first = session.context.pools[0].unshared_key
             args = self._kv_args
+            slot_off = session.slot * first.stride(0) * first.element_size()
             self._kv_args = (
                 *args[:4],
-                session.slot * first.stride(0) * first.element_size(),
+                slot_off,
                 *args[5:],
             )
+            self._refresh_kv_vec4(first.shape[4], first.shape[2], slot_off, args[2], args[3])
         self.session = session
         self._closed = False
 
@@ -617,10 +689,7 @@ class BeamSearchRunner:
             PREFILL=prefill,
         )
         if not prefill:
-            _select_kv_gather_kernel[self._kv_grid](
-                *self._kv_args, s["parent_ids"], **self._kv_kwargs
-            )
-            _select_kv_scatter_kernel[self._kv_grid](*self._kv_args, **self._kv_kwargs)
+            self._reorder_kv()
         ops._commit_step_kernel[(1,)](
             s["active_mask"],
             s["num_generated_tokens"],

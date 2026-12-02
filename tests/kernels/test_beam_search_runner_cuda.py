@@ -919,3 +919,64 @@ def test_prefill_all_eos_and_layout_validation():
     assert runner.state.num_generated_tokens.cpu().item() == 1
     assert runner.state.num_decode_steps.cpu().item() == 0
     assert len(_completed(runner.state)) == 4
+
+
+@pytest.mark.l2
+def test_vec4_kv_reorder_guards_and_pair_kv_cache_parity():
+    from vllm_gr.ops.cuda.beam_kv_cache import cache_unshared_kv_graph, copy_suffix_kv_graph
+    from vllm_gr.ops.cuda.beam_kv_reorder import (
+        can_use_vec4_kv_reorder,
+        select_unshared_kv_fused,
+    )
+
+    good_pool_strides = (4096, 1024, 512, 128, 1)
+    good_aux_strides = (4096, 1024, 512, 128, 1)
+    assert can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    # Non-2-byte dtype (FP8 / FP32), non-unit innermost stride, and unaligned batch stride must fail.
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=1
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=4
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, (4096, 1024, 512, 128, 2), good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, (4098, 1024, 512, 128, 1), good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+
+    # Verify vec4 KV reorder bit-exactness against reference permutation.
+    torch.manual_seed(2026)
+    pool_k = [torch.randn((2, 8, 4, 4, 128), device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    pool_v = [torch.randn((2, 8, 4, 4, 128), device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    aux_k = torch.empty((2, 8, 4, 4, 128), device="cuda", dtype=torch.bfloat16)
+    aux_v = torch.empty((2, 8, 4, 4, 128), device="cuda", dtype=torch.bfloat16)
+    perm = torch.tensor([3, 1, 7, 0, 2, 6, 5, 4], device="cuda", dtype=torch.int32)
+    ref_k = [p.clone() for p in pool_k]
+    ref_v = [p.clone() for p in pool_v]
+    for rk, rv in zip(ref_k, ref_v):
+        rk[1, :, :, :3, :] = rk[1, perm, :, :3, :]
+        rv[1, :, :, :3, :] = rv[1, perm, :, :3, :]
+    assert select_unshared_kv_fused(perm, 1, pool_k, pool_v, 2, aux_k, aux_v)
+    for k, v, rk, rv in zip(pool_k, pool_v, ref_k, ref_v):
+        assert torch.equal(k, rk)
+        assert torch.equal(v, rv)
+
+    # Verify paired K+V cache write & suffix copy (matching dtypes and mismatched dtype fallback).
+    step_buf = torch.tensor([1], device="cuda", dtype=torch.int32)
+    for v_dtype in (torch.bfloat16, torch.float16):
+        pk = torch.zeros((2, 8, 4, 4, 128), device="cuda", dtype=torch.bfloat16)
+        pv = torch.zeros((2, 8, 4, 4, 128), device="cuda", dtype=v_dtype)
+        ck = torch.randn((8, 4, 128), device="cuda", dtype=torch.bfloat16)
+        cv = torch.randn((8, 4, 128), device="cuda", dtype=v_dtype)
+        cache_unshared_kv_graph(pk, pv, ck, cv, 1, step_buf)
+        assert torch.equal(pk[1, :, :, 1, :], ck)
+        assert torch.equal(pv[1, :, :, 1, :], cv)
+        sk = torch.empty((8 * 4, 4, 128), device="cuda", dtype=torch.bfloat16)
+        sv = torch.empty((8 * 4, 4, 128), device="cuda", dtype=v_dtype)
+        copy_suffix_kv_graph(pk, pv, sk, sv, 1, step_buf, beam_width=8)
+        assert torch.equal(sk[: 8 * 2].view(8, 2, 4, 128)[:, 1, :, :], ck)
+        assert torch.equal(sv[: 8 * 2].view(8, 2, 4, 128)[:, 1, :, :], cv)
