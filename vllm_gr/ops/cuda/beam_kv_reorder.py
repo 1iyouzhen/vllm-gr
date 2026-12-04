@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Duplicate-safe, bit-exact all-layer CUDA KV gather/scatter primitives."""
 
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -111,8 +113,10 @@ def _select_kv_gather_vec4_kernel(
     for s in range(steps):
         src = src_off + s * stride_ps_vec + d
         dst = dst_off + s * stride_as_vec + d
-        tl.store(k_dst + dst, tl.load(k_src + src, mask=mask), mask=mask)
-        tl.store(v_dst + dst, tl.load(v_src + src, mask=mask), mask=mask)
+        k_val = tl.load(k_src + src, mask=mask)
+        v_val = tl.load(v_src + src, mask=mask)
+        tl.store(k_dst + dst, k_val, mask=mask)
+        tl.store(v_dst + dst, v_val, mask=mask)
 
 
 @triton.jit
@@ -210,8 +214,10 @@ def _select_kv_scatter_vec4_kernel(
     for s in range(steps):
         src = src_off + s * stride_as_vec + d
         dst = dst_off + s * stride_ps_vec + d
-        tl.store(k_dst + dst, tl.load(k_src + src, mask=mask), mask=mask)
-        tl.store(v_dst + dst, tl.load(v_src + src, mask=mask), mask=mask)
+        k_val = tl.load(k_src + src, mask=mask)
+        v_val = tl.load(v_src + src, mask=mask)
+        tl.store(k_dst + dst, k_val, mask=mask)
+        tl.store(v_dst + dst, v_val, mask=mask)
 
 
 def can_use_vec4_kv_reorder(
@@ -221,14 +227,16 @@ def can_use_vec4_kv_reorder(
     aux_strides: tuple[int, ...],
     aux_k_addr: int,
     aux_v_addr: int,
-    pool_addrs: tuple[int, ...] = (),
+    pool_addrs: tuple[int, ...],
     *,
     element_size: int = 2,
 ) -> bool:
     """Return True when 64-bit (4x uint16) vectorized KV reorder is alignment-safe."""
     if element_size != 2 or head_dim <= 0 or head_dim % 4 != 0:
         return False
-    if len(pool_strides) < 5 or len(aux_strides) < 5:
+    if len(pool_strides) != 5 or len(aux_strides) != 5:
+        return False
+    if not pool_addrs:
         return False
     if pool_strides[4] != 1 or aux_strides[4] != 1:
         return False
@@ -249,6 +257,39 @@ def can_use_vec4_kv_reorder(
             aux_strides[3],
         )
     )
+
+
+def build_vec4_kv_reorder_kwargs(
+    head_dim: int,
+    num_heads: int,
+    pool_strides: tuple[int, ...],
+    aux_strides: tuple[int, ...],
+    *,
+    active_mask: torch.Tensor | None = None,
+    execute: torch.Tensor | None = None,
+    device_steps: bool = False,
+) -> dict[str, Any]:
+    """Build shared Triton launch kwargs for 64-bit vec4 KV gather/scatter kernels."""
+    d_vec = head_dim // 4
+    block_d_vec = triton.next_power_of_2(d_vec)
+    kwargs: dict[str, Any] = {
+        "H": num_heads,
+        "BLOCK_D_VEC": block_d_vec,
+        "D_VEC": d_vec,
+        "stride_pw_vec": pool_strides[1] // 4,
+        "stride_ph_vec": pool_strides[2] // 4,
+        "stride_ps_vec": pool_strides[3] // 4,
+        "stride_al_vec": aux_strides[0] // 4,
+        "stride_aw_vec": aux_strides[1] // 4,
+        "stride_ah_vec": aux_strides[2] // 4,
+        "stride_as_vec": aux_strides[3] // 4,
+        "num_warps": 1 if block_d_vec <= 32 else (2 if block_d_vec <= 64 else 4),
+    }
+    if device_steps:
+        kwargs["active_mask"] = active_mask
+        kwargs["execute"] = execute
+        kwargs["DEVICE_STEPS"] = True
+    return kwargs
 
 
 def select_unshared_kv_fused(
@@ -278,33 +319,49 @@ def select_unshared_kv_fused(
         return False
     n = beam_index.shape[0]
     first = unshared_key_caches[0]
-    if not first.is_cuda or first.element_size() != 2:
-        return False
-    if aux_key.dim() != 5 or aux_key.shape[0] != len(unshared_key_caches):
-        return False  # unexpected aux layout → Python fallback
-    _, _, H, _, D = aux_key.shape
-    steps = decode_step + 1
-    # All layers must share layout (they do: same-shape contiguous pools) and
-    # the head_dim axis must be unit-stride in both pool and aux.
-    ref_strides = first.stride()
-    if ref_strides[4] != 1 or aux_key.stride(4) != 1:
-        return False
-    if validate_layout and (
-        any(p.stride() != ref_strides for p in unshared_key_caches)
-        or any(v.stride() != ref_strides for v in unshared_value_caches)
-    ):
-        return False
-
-    if not beam_index.is_contiguous():
+    if not first.is_cuda or first.dim() != 5 or first.element_size() != 2:
         return False
     device = first.device
+    aux_strides = aux_key.stride()
+    if (
+        aux_key.dim() != 5
+        or aux_key.shape[0] != len(unshared_key_caches)
+        or aux_key.device != device
+        or aux_key.element_size() != 2
+        or aux_value.shape != aux_key.shape
+        or aux_value.stride() != aux_strides
+        or aux_value.device != device
+        or aux_value.element_size() != 2
+    ):
+        return False  # unexpected aux layout or dtype → Python fallback
+    _, _, H, _, D = aux_key.shape
+    steps = decode_step + 1
+    # All layers must share 2-byte storage and layout, and the head_dim axis
+    # must be unit-stride in both pool and aux.
+    ref_strides = first.stride()
+    if ref_strides[4] != 1 or aux_strides[4] != 1:
+        return False
+    if not beam_index.is_contiguous():
+        return False
+
+    k_addrs: list[int] = []
+    v_addrs: list[int] = []
+    for k_pool, v_pool in zip(unshared_key_caches, unshared_value_caches):
+        if k_pool.element_size() != 2 or v_pool.element_size() != 2:
+            return False
+        if validate_layout and (
+            k_pool.stride() != ref_strides
+            or v_pool.stride() != ref_strides
+            or k_pool.device != device
+            or v_pool.device != device
+        ):
+            return False
+        k_addrs.append(k_pool.data_ptr())
+        v_addrs.append(v_pool.data_ptr())
+
     if pool_key_ptrs is None or pool_value_ptrs is None:
-        k_ptrs = torch.tensor(
-            [p.data_ptr() for p in unshared_key_caches], dtype=torch.int64, device=device
-        )
-        v_ptrs = torch.tensor(
-            [p.data_ptr() for p in unshared_value_caches], dtype=torch.int64, device=device
-        )
+        k_ptrs = torch.tensor(k_addrs, dtype=torch.int64, device=device)
+        v_ptrs = torch.tensor(v_addrs, dtype=torch.int64, device=device)
     else:
         k_ptrs = pool_key_ptrs
         v_ptrs = pool_value_ptrs
@@ -320,7 +377,7 @@ def select_unshared_kv_fused(
                     return False
     # The batch-slot offset advances the byte addresses directly instead of
     # passing a stride_pb argument into the kernels.
-    slot_off = slot * ref_strides[0] * first.element_size()
+    slot_off = slot * ref_strides[0] * 2
     grid = (len(unshared_key_caches) * n * H,)
     aux_k_addr = aux_key.data_ptr()
     aux_v_addr = aux_value.data_ptr()
@@ -333,39 +390,18 @@ def select_unshared_kv_fused(
         n,
         steps,
     )
-    pool_addrs = tuple(t.data_ptr() for t in (*unshared_key_caches, *unshared_value_caches))
-    elem_size = (
-        first.element_size()
-        if aux_key.element_size() == first.element_size()
-        and aux_value.element_size() == first.element_size()
-        and all(t.element_size() == first.element_size() for t in unshared_value_caches)
-        else 0
-    )
+    pool_addrs = (*k_addrs, *v_addrs)
     if can_use_vec4_kv_reorder(
         D,
         slot_off,
         ref_strides,
-        aux_key.stride(),
+        aux_strides,
         aux_k_addr,
         aux_v_addr,
         pool_addrs,
-        element_size=elem_size,
+        element_size=2,
     ):
-        d_vec = D // 4
-        block_d_vec = triton.next_power_of_2(d_vec)
-        vec_kwargs = {
-            "H": H,
-            "BLOCK_D_VEC": block_d_vec,
-            "D_VEC": d_vec,
-            "stride_pw_vec": ref_strides[1] // 4,
-            "stride_ph_vec": ref_strides[2] // 4,
-            "stride_ps_vec": ref_strides[3] // 4,
-            "stride_al_vec": aux_key.stride(0) // 4,
-            "stride_aw_vec": aux_key.stride(1) // 4,
-            "stride_ah_vec": aux_key.stride(2) // 4,
-            "stride_as_vec": aux_key.stride(3) // 4,
-            "num_warps": 1 if block_d_vec <= 32 else (2 if block_d_vec <= 64 else 4),
-        }
+        vec_kwargs = build_vec4_kv_reorder_kwargs(D, H, ref_strides, aux_strides)
         _select_kv_gather_vec4_kernel[grid](*base_args, beam_index, **vec_kwargs)
         _select_kv_scatter_vec4_kernel[grid](*base_args, **vec_kwargs)
         return True
@@ -376,10 +412,10 @@ def select_unshared_kv_fused(
         "stride_pw": ref_strides[1],
         "stride_ph": ref_strides[2],
         "stride_ps": ref_strides[3],
-        "stride_al": aux_key.stride(0),
-        "stride_aw": aux_key.stride(1),
-        "stride_ah": aux_key.stride(2),
-        "stride_as": aux_key.stride(3),
+        "stride_al": aux_strides[0],
+        "stride_aw": aux_strides[1],
+        "stride_ah": aux_strides[2],
+        "stride_as": aux_strides[3],
     }
     _select_kv_gather_kernel[grid](*base_args, beam_index, **kernel_kwargs)
     _select_kv_scatter_kernel[grid](*base_args, **kernel_kwargs)

@@ -161,6 +161,7 @@ def copy_suffix_kv_graph(
 
     if (
         pool_key.dtype == pool_value.dtype
+        and suffix_k_buf.dtype == suffix_v_buf.dtype
         and pool_key.stride() == pool_value.stride()
         and pool_key.shape == pool_value.shape
     ):
@@ -330,6 +331,7 @@ def cache_unshared_kv_graph(
 
     if (
         pool_key.dtype == pool_value.dtype
+        and curr_key.dtype == curr_value.dtype
         and pool_key.stride() == pool_value.stride()
         and pool_key.shape == pool_value.shape
     ):

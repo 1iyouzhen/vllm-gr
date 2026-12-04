@@ -16,6 +16,7 @@ from vllm_gr.ops.cuda.beam_kv_reorder import (
     _select_kv_gather_vec4_kernel,
     _select_kv_scatter_kernel,
     _select_kv_scatter_vec4_kernel,
+    build_vec4_kv_reorder_kwargs,
     can_use_vec4_kv_reorder,
 )
 from vllm_gr.ops.cuda.beam_selection import (
@@ -161,17 +162,6 @@ class BeamSearchRunner:
         )
         self._kv_pool_strides = first.stride()
         self._kv_aux_strides = aux.stride()
-        self._kv_elem_size = (
-            first.element_size()
-            if aux.element_size() == first.element_size()
-            and context.aux_value_buf.element_size() == first.element_size()
-            and all(
-                p.unshared_key.element_size() == first.element_size()
-                and p.unshared_value.element_size() == first.element_size()
-                for p in context.pools
-            )
-            else 0
-        )
         self._kv_args = (
             context.pool_key_ptrs,
             context.pool_value_ptrs,
@@ -212,25 +202,15 @@ class BeamSearchRunner:
             aux_k_addr,
             aux_v_addr,
             self._kv_pool_addrs,
-            element_size=self._kv_elem_size,
         ):
-            d_vec = head_dim // 4
-            block_d_vec = triton.next_power_of_2(d_vec)
-            self._kv_vec4_kwargs = dict(
-                H=num_heads,
-                BLOCK_D_VEC=block_d_vec,
-                D_VEC=d_vec,
-                stride_pw_vec=self._kv_pool_strides[1] // 4,
-                stride_ph_vec=self._kv_pool_strides[2] // 4,
-                stride_ps_vec=self._kv_pool_strides[3] // 4,
-                stride_al_vec=self._kv_aux_strides[0] // 4,
-                stride_aw_vec=self._kv_aux_strides[1] // 4,
-                stride_ah_vec=self._kv_aux_strides[2] // 4,
-                stride_as_vec=self._kv_aux_strides[3] // 4,
+            self._kv_vec4_kwargs = build_vec4_kv_reorder_kwargs(
+                head_dim,
+                num_heads,
+                self._kv_pool_strides,
+                self._kv_aux_strides,
                 active_mask=self._state["active_mask"],
                 execute=self._scratch["reorder"],
-                DEVICE_STEPS=True,
-                num_warps=1 if block_d_vec <= 32 else (2 if block_d_vec <= 64 else 4),
+                device_steps=True,
             )
         else:
             self._kv_vec4_kwargs = None
