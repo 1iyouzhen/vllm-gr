@@ -28,7 +28,9 @@ _NATIVE_NPU_FILES = {
     "e2e/test_beam_search_performance_npu.py",
     "e2e/test_beam_search_recall_npu.py",
     "e2e/test_dynamic_beam_npu.py",
+    "e2e/test_engine_entrypoint_startup_npu.py",
     "e2e/test_onerec_public_api_npu.py",
+    "e2e/test_onerec_sessions_npu.py",
     "e2e/test_run_offline_benchmark_npu.py",
 }
 
@@ -54,11 +56,6 @@ def _uses_dormant_npu_route(item: pytest.Item) -> bool:
     file = item.path.name
     if "npu_test" in item.keywords and "gpu_test" not in item.keywords:
         return item.path.relative_to(Path(__file__).parent).as_posix() not in _NATIVE_NPU_FILES
-    if file == "test_runtime_wiring.py":
-        return name == "test_partial_platform_failure_stops_common_plan_and_retains_cause" or (
-            name == "test_plugin_routes_validation_and_patches_through_selected_integration"
-            and params.get("device_type") == "npu"
-        )
     if file == "test_runtime_versions.py":
         return name in {
             "test_environment_checks_ascend_runtime_on_npu",
