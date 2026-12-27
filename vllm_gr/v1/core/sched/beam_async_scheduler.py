@@ -242,12 +242,31 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
+def _get_num_prefill_blocks_to_allocate(
+    manager: Any, request_id: str, num_prompt_tokens: int, num_computed_tokens: int
+) -> int:
+    # Each group has its own block size and allocation policy. A one-token
+    # generation ends in Prefill, so the full prompt is the entire reservation.
+    return manager.coordinator.get_num_blocks_to_allocate(
+        request_id=request_id,
+        num_tokens=num_prompt_tokens,
+        new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
+        num_encoder_tokens=0,
+        total_computed_tokens=num_computed_tokens,
+        num_local_computed_tokens=num_computed_tokens,
+        num_tokens_main_model=num_prompt_tokens,
+        prefill_end=num_prompt_tokens,
+        num_prompt_tokens=num_prompt_tokens,
+    )
+
+
 def _first_prefill_cache_pins(
     scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
 ) -> tuple[KVCacheBlock, ...] | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
-    if manager.num_kv_cache_groups != 1:
+    mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
+    if mapping is None and manager.num_kv_cache_groups != 1:
         raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
     pool = manager.block_pool
     block_size = scheduler.block_size
@@ -259,6 +278,15 @@ def _first_prefill_cache_pins(
     prefill_tokens = 0
     for request_id in owner.request_ids:
         request = scheduler.requests[request_id]
+        if mapping is not None:
+            if request_id in holding_ids:
+                for group in manager.get_blocks(request_id).blocks:
+                    held_block_ids.update(block.block_id for block in group if not block.is_null)
+            new_blocks += _get_num_prefill_blocks_to_allocate(
+                manager, request_id, request.num_prompt_tokens, request.num_computed_tokens
+            )
+            prefill_tokens += max(0, request.num_prompt_tokens - request.num_computed_tokens)
+            continue
         extent = cdiv(request.num_prompt_tokens + owner.max_decode_steps, block_size)
         if request_id in holding_ids:
             blocks = manager.get_blocks(request_id).blocks[0]
@@ -693,16 +721,25 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         raise GRAdmissionError(str(error)) from error
     manager = getattr(scheduler, "kv_cache_manager", None)
     if manager is not None:
+        mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
+        if mapping is not None and manager.enable_caching:
+            raise GRAdmissionError("Hybrid Beam Prefill requires prefix caching disabled")
         pool = manager.block_pool
         block_size = scheduler.cache_config.block_size
         required_blocks = 0
         for engine_request in engine_requests:
-            extent = len(engine_request.prompt_token_ids) + request.beam_params.max_tokens - 1
-            required_blocks += (extent + block_size - 1) // block_size
+            num_prompt_tokens = len(engine_request.prompt_token_ids)
+            extent = num_prompt_tokens + request.beam_params.max_tokens - 1
             if extent >= manager.max_model_len:
                 raise GRAdmissionError(
                     "Asynchronous scheduling request exceeds the total native KV capacity"
                 )
+            if mapping is not None:
+                required_blocks += _get_num_prefill_blocks_to_allocate(
+                    manager, engine_request.request_id, num_prompt_tokens, 0
+                )
+            else:
+                required_blocks += (extent + block_size - 1) // block_size
         watermark = manager.watermark_blocks if len(engine_requests) > 1 else 0
         if not manager.enable_caching and required_blocks + watermark > pool.num_gpu_blocks - 1:
             raise GRAdmissionError(
@@ -866,15 +903,19 @@ def attach_gr_stage_metadata(
         touched: list[Any] = []
         lease_groups: list[tuple[Any, ...]] = []
         block_rows: list[tuple[int, ...]] = []
+        mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
         for request_id in request_ids:
             kv = manager.get_blocks(request_id)
             for group in kv.blocks:
                 touched.extend(group)
                 lease_groups.append(tuple(reversed(group)))
-            # Only one uniform KV group can be represented as one row per
-            # request. Keep the lease for every group even when publication is
-            # unavailable; the Worker rejects unsupported multi-group GR.
-            if len(kv.blocks) == 1:
+            # All groups stay leased while Beam uses just the full-attention block table.
+            if mapping is not None:
+                (full_attention_block_ids,) = kv.get_block_ids(
+                    group_ids=(mapping.full_attention_group_id,)
+                )
+                block_rows.append(tuple(full_attention_block_ids))
+            elif len(kv.blocks) == 1:
                 block_ids = getattr(kv, "get_block_ids", None)
                 if callable(block_ids):
                     groups = block_ids()

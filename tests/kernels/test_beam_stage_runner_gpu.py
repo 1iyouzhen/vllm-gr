@@ -20,12 +20,14 @@ from torch.cuda.streams import Event as CUDAEvent
 
 from tests.helpers.beam_requests import make_batch_request
 from tests.helpers.paths import REPO_ROOT
+from tests.helpers.qwen35_kv import qwen35_groups, qwen35_model_config
 from tests.kernels.beam_stage_test_utils import (
     admission_worker,
     dispatch,
     metadata,
     prepare_binding,
     runtime,
+    v2_prefill_state,
 )
 from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES
 from vllm_gr.constraints.versioned_table import (
@@ -55,6 +57,10 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 )
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers, bind_device_inputs
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
+from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import (
+    make_patched_initialize_kv_cache_v2,
+    make_patched_profile_cudagraph_memory_v2,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
@@ -79,6 +85,225 @@ def test_admission_accepts_full_attention(dtype):
     done = torch.Event()
     done.record()
     owner.release(owner.binding, consumer_done=done)
+
+
+@pytest.fixture(params=[False, True], ids=["dense", "moe"])
+def qwen35_worker(request):
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+        QwenGDNAttentionBackend,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+
+    from vllm_gr.config.parser import resolve_startup_config
+    from vllm_gr.platforms import get_current_gr_platform
+    from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+
+    if get_current_gr_platform().backend_id != "cuda":
+        pytest.skip("Hybrid Beam is enabled only on CUDA")
+    worker = admission_worker(dtype=torch.bfloat16)
+    worker.constraint_backend = None
+    config = worker.vllm_config
+    config.device_config = SimpleNamespace(device_type="cuda")
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.cache_config = worker.cache_config
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.mamba_cache_dtype = "auto"
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    model = config.model_config = worker.model_config
+    vars(model).update(vars(qwen35_model_config(moe=request.param)))
+    model.dtype = torch.bfloat16
+    text = model.hf_text_config
+    model.get_num_layers = lambda _: text.num_hidden_layers
+    model.get_num_attention_heads = lambda _: text.num_attention_heads
+    model.get_num_kv_heads = lambda _: text.num_key_value_heads
+    model.get_head_size = lambda: text.head_dim
+    gr, _, _ = resolve_startup_config(
+        {"attention-config": {"backend": "CUSTOM"}},
+        {
+            "beam_batch_sizes": [1],
+            "beam_width": [4],
+            "candidate_width": [4],
+            "max_decode_steps": 1,
+            "constraint_mode": "none",
+            "beam_graph_enabled": False,
+            "prefill_graph_enabled": False,
+            "worker_decision": True,
+            "enable_short_suffix_attention": False,
+        },
+    )
+    gr.write_to_vllm_config(config)
+    groups = qwen35_groups(model)
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=2, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    layers = worker.compilation_config.static_forward_context = {}
+    for group in groups:
+        for name, spec in group.kv_cache_specs.items():
+            if isinstance(spec, AttentionSpec):
+                impl = Mock(spec=CudaBeamAttentionImpl)
+                impl.num_heads = text.num_attention_heads
+                impl.num_kv_heads = spec.num_kv_heads
+                impl.head_size = spec.head_size
+                impl.sliding_window = (-1, -1)
+                layers[name] = SimpleNamespace(
+                    impl=impl,
+                    kv_cache=torch.empty(
+                        (2, spec.num_kv_heads, spec.block_size, 2 * spec.head_size),
+                        dtype=spec.dtype,
+                        device=worker.device,
+                    ),
+                )
+            else:
+                layer = Mock(spec=QwenGatedDeltaNetAttention)
+                layer.get_attn_backend.return_value = QwenGDNAttentionBackend
+                layer.gdn_prefill_backend = "triton"
+                layer.kv_cache = tuple(
+                    torch.empty((2, *shape), dtype=dtype, device=worker.device)
+                    for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True)
+                )
+                layers[name] = layer
+    return worker
+
+
+def _initialize_beam_cache(worker, *, is_profiling=False):
+    # The fixture already has native views. Exercise the production initialization hook.
+    initialize = make_patched_initialize_kv_cache_v2(lambda *args, **kwargs: None)
+    initialize(worker, worker.kv_cache_config, is_profiling=is_profiling)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_qwen35_prefill_keeps_native_gdn_and_uses_full_attention_kv(qwen35_worker):
+    worker = qwen35_worker
+    scheduled = dispatch(metadata(n=1))
+    layers = worker.compilation_config.static_forward_context
+    native_states = {
+        name: layer.kv_cache for name, layer in layers.items() if name.endswith(".linear_attn")
+    }
+    _initialize_beam_cache(worker)
+    mapping = worker._gr_beam_kv_cache_mapping
+    assert mapping.full_attention_group_id == 1
+    text = worker.model_config.hf_text_config
+    num_full_attention_layers = 0
+    for layer_idx, layer_type in enumerate(text.layer_types):
+        if layer_type == "full_attention":
+            layer = layers[f"model.layers.{layer_idx}.self_attn.attn"]
+            assert layer._beam_pool_index == num_full_attention_layers
+            num_full_attention_layers += 1
+        else:
+            name = f"model.layers.{layer_idx}.linear_attn"
+            layer = layers[name]
+            assert not hasattr(layer, "_beam_pool_index")
+            assert layer.kv_cache is native_states[name]
+
+    with patch(
+        "vllm_gr.v1.beam.kv_cache_mapping.get_beam_kv_cache_mapping", side_effect=AssertionError
+    ):
+        owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+    assert owner.inputs.block_size == 16
+    assert len(worker._beam_context.pools) == num_full_attention_layers
+
+    hidden = torch.zeros((1, text.hidden_size), dtype=torch.bfloat16, device=worker.device)
+    native = v2_prefill_state(scheduled, hidden)
+    worker.model = SimpleNamespace(compute_logits=Mock(return_value=hidden))
+    original = Mock(side_effect=lambda w, _: setattr(w, "execute_model_state", native))
+    assert owner.hooks.prefill_logits(original, scheduled) is hidden
+    original.assert_called_once_with(worker, scheduled)
+    torch.testing.assert_close(worker.model.compute_logits.call_args.args[0], hidden)
+    worker.postprocess_num_computed_tokens.assert_called_once_with(native.input_batch)
+    assert worker.execute_model_state is None
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+    assert worker._beam_context.registry.num_active_sessions == 0
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        ("gdn", "native CUDA GDN"),
+        ("conv_shape", "conv_state"),
+        ("ssm_dtype", "ssm_state"),
+        ("ssm_device", "ssm_state"),
+        ("ssm_layout", "ssm_state slot layout"),
+        ("ssm_offset", "ssm_state requires 16-byte alignment"),
+        ("full_attention", "CUDA Beam attention"),
+        ("kv_blocks", "KV cache"),
+        ("pool_shape", "CUDA Beam attention"),
+    ],
+)
+def test_hybrid_beam_rejects_invalid_cache_at_initialization(qwen35_worker, failure, error):
+    worker = qwen35_worker
+    layers = worker.compilation_config.static_forward_context
+    gdn_name = next(name for name in layers if name.endswith(".linear_attn"))
+    gdn = layers[gdn_name]
+    conv_state, ssm_state = gdn.kv_cache
+    full_attention = next(
+        layer for name, layer in layers.items() if name.endswith(".self_attn.attn")
+    )
+    if failure == "gdn":
+        layers[gdn_name] = object()
+    elif failure == "conv_shape":
+        gdn.kv_cache = (conv_state[:, :-1], ssm_state)
+    elif failure == "ssm_dtype":
+        gdn.kv_cache = (conv_state, ssm_state.bfloat16())
+    elif failure == "ssm_device":
+        gdn.kv_cache = (conv_state, torch.empty_like(ssm_state, device="cpu"))
+    elif failure == "ssm_layout":
+        # Preserve shape and last stride while making the slot non-contiguous.
+        gdn.kv_cache = (conv_state, ssm_state.transpose(1, 2).contiguous().transpose(1, 2))
+    elif failure == "ssm_offset":
+        storage = ssm_state.new_empty((ssm_state.numel() + 1,))
+        gdn.kv_cache = (conv_state, storage[1:].view_as(ssm_state))
+    elif failure == "full_attention":
+        full_attention.impl = object()
+    elif failure == "kv_blocks":
+        full_attention.kv_cache = full_attention.kv_cache[:1]
+    elif failure == "pool_shape":
+        worker.model_config.get_num_kv_heads = lambda _: 1
+    with pytest.raises(ValueError, match=error):
+        _initialize_beam_cache(worker)
+    assert not hasattr(worker, "_gr_beam_kv_cache_mapping")
+    assert all(not hasattr(layer, "_beam_pool_index") for layer in layers.values())
+    assert not hasattr(worker, "_beam_context")
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_hybrid_beam_cache_rebuilt_after_profile_and_invalidated_on_failure(qwen35_worker):
+    worker = qwen35_worker
+    profile = make_patched_profile_cudagraph_memory_v2(
+        lambda runner: _initialize_beam_cache(runner, is_profiling=True)
+    )
+    profile(worker)
+    first_attention = worker.model_config.hf_text_config.layer_types.index("full_attention")
+    layer = worker.compilation_config.static_forward_context[
+        f"model.layers.{first_attention}.self_attn.attn"
+    ]
+    assert not hasattr(worker, "_gr_beam_kv_cache_mapping")
+    assert not hasattr(layer, "_beam_pool_index")
+    groups = worker.kv_cache_config.kv_cache_groups
+    groups[0], groups[1] = groups[1], groups[0]
+    _initialize_beam_cache(worker)
+    assert worker._gr_beam_kv_cache_mapping.full_attention_group_id == 0
+    with pytest.raises(ValueError, match="matching capacity"):
+        get_stage_runner(worker, dispatch(metadata(n=2)), hooks_type=CudaStageHooksV2)
+    owner = get_stage_runner(worker, dispatch(metadata(n=1)), hooks_type=CudaStageHooksV2)
+    with pytest.raises(RuntimeError, match="drain"):
+        _initialize_beam_cache(worker)
+    assert layer._beam_pool_index == 0
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+    layer.kv_cache = layer.kv_cache[:1]
+    with pytest.raises(ValueError, match="KV cache"):
+        _initialize_beam_cache(worker)
+    assert not hasattr(worker, "_gr_beam_kv_cache_mapping")
+    assert not hasattr(layer, "_beam_pool_index")
+    assert not hasattr(worker, "_beam_context")
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

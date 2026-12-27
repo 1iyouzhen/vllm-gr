@@ -1,0 +1,362 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Exercise Qwen3.5 prefill admission before any worker or cache allocation."""
+
+import json
+from dataclasses import asdict
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from msgspec.structs import replace
+
+from tests.helpers.beam_requests import make_batch_request
+from tests.helpers.cuda_platform import CudaGRPlatform
+from tests.helpers.gr_config import SchedulerConfigStub
+from tests.helpers.qwen35_kv import qwen35_model_config
+from vllm_gr.config import GRConfig
+from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.config.parser import resolve_startup_config
+from vllm_gr.models import get_beam_model_spec
+from vllm_gr.platforms.interface import GRPlatform
+from vllm_gr.v1.beam.admission import (
+    beam_limits,
+    get_local_beam_limits,
+    verify_hybrid_beam_limits,
+)
+from vllm_gr.v1.engine.beam_admission import validate_gr_request
+
+pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
+
+
+def _config(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    moe: bool = False,
+    deployment: dict[str, object] | None = None,
+) -> SimpleNamespace:
+    platform = CudaGRPlatform()
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda: platform)
+    model_config = qwen35_model_config(moe=moe)
+    model_config.max_model_len = 512
+    config = SimpleNamespace(
+        additional_config={},
+        device_config=SimpleNamespace(device_type="cuda"),
+        scheduler_config=SchedulerConfigStub(
+            async_scheduling=True, disable_hybrid_kv_cache_manager=False, max_num_batched_tokens=512
+        ),
+        model_config=model_config,
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_ssm_cache_dtype="float32"),
+    )
+    gr, _, _ = resolve_startup_config(
+        {"attention-config": {"backend": "CUSTOM"}},
+        {
+            "beam_batch_sizes": [1],
+            "beam_width": [4],
+            "candidate_width": [4],
+            "max_decode_steps": 1,
+            "constraint_mode": "none",
+            "beam_graph_enabled": False,
+            "prefill_graph_enabled": False,
+            "worker_decision": True,
+            **(deployment or {}),
+        },
+    )
+    gr.write_to_vllm_config(config)
+    return config
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("moe", "architecture"),
+    [(False, "Qwen3_5ForCausalLM"), (True, "Qwen3_5MoeForCausalLM")],
+)
+def test_qwen35_text_and_language_only_wrapper(
+    monkeypatch: pytest.MonkeyPatch, moe: bool, architecture: str
+) -> None:
+    config = _config(monkeypatch, moe=moe)
+    model = config.model_config
+    wrapper = verify_hybrid_beam_limits(config)
+    assert wrapper.is_moe is moe
+    assert beam_limits(config).execution_mode == "prefill_only"
+    validate_gr_execution_config(config)
+    model.architecture = architecture
+    model.is_multimodal_model = False
+    model.multimodal_config = None
+    assert get_beam_model_spec(model).layers == wrapper.layers
+    assert beam_limits(config).execution_mode == "prefill_only"
+    validate_gr_execution_config(config)
+
+
+def test_reject_disabled_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(monkeypatch)
+    config.use_v2_model_runner = False
+    with pytest.raises(ValueError, match="CUDA V2"):
+        validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("field", "value"),
+    [
+        ("model_type", "qwen3_5_moe_text"),
+        ("num_key_value_heads", 3),
+        ("num_attention_heads", 0),
+        ("head_dim", 96),
+        ("head_dim", 512),
+        ("linear_num_value_heads", 17),
+        ("linear_num_key_heads", 0),
+        ("linear_key_head_dim", 512),
+        ("linear_conv_kernel_dim", 1),
+        ("linear_conv_kernel_dim", 8),
+        ("layer_types", ["full_attention"] * 24),
+    ],
+)
+def test_reject_invalid_hybrid_layers(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    config = _config(monkeypatch)
+    setattr(config.model_config.hf_text_config, field, value)
+    with pytest.raises(ValueError, match="hybrid Beam|Qwen3.5"):
+        validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_hybrid_admission_uses_layer_capabilities(
+    monkeypatch: pytest.MonkeyPatch, moe: bool
+) -> None:
+    config = _config(monkeypatch, moe=moe)
+    text = config.model_config.hf_text_config
+    text.layer_types = [
+        "full_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+    ]
+    text.num_hidden_layers = len(text.layer_types)
+    text.hidden_size = 1536
+    text.num_attention_heads = 12
+    text.num_key_value_heads = 4
+    text.head_dim = 128
+    text.linear_num_key_heads = 8
+    text.linear_num_value_heads = 16
+    assert beam_limits(config).execution_mode == "prefill_only"
+    validate_gr_execution_config(config)
+
+
+def test_cuda_rejects_inconsistent_full_attention_pool_dimensions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(monkeypatch)
+    model = config.model_config
+    arch = SimpleNamespace(total_num_attention_heads=8, total_num_kv_heads=2, head_size=256)
+    model.model_arch_config = [arch] * model.hf_text_config.num_hidden_layers
+    model.model_arch_config[3] = SimpleNamespace(
+        total_num_attention_heads=16, total_num_kv_heads=2, head_size=256
+    )
+    with pytest.raises(ValueError, match="does not support hybrid Beam"):
+        get_local_beam_limits(config, CudaGRPlatform())
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_reject_vision_inputs(monkeypatch: pytest.MonkeyPatch, moe: bool) -> None:
+    config = _config(monkeypatch, moe=moe)
+    config.model_config.multimodal_config.language_model_only = False
+    with pytest.raises(ValueError, match="hybrid Beam|Qwen3.5"):
+        validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_reject_language_only_wrapper_with_mm_embeds(
+    monkeypatch: pytest.MonkeyPatch, moe: bool
+) -> None:
+    config = _config(monkeypatch, moe=moe)
+    model = config.model_config
+    # vLLM keeps multimodal input support when embeddings can bypass the encoder.
+    model.multimodal_config.enable_mm_embeds = True
+    model.supports_multimodal_inputs = True
+    with pytest.raises(ValueError, match="multimodal inputs"):
+        get_local_beam_limits(config, CudaGRPlatform())
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_cuda_hybrid_requires_worker_decision(monkeypatch: pytest.MonkeyPatch, moe: bool) -> None:
+    config = _config(monkeypatch, moe=moe, deployment={"worker_decision": False})
+    with pytest.raises(ValueError, match="worker_decision=True"):
+        get_local_beam_limits(config, CudaGRPlatform())
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("section", "field", "value", "error"),
+    [
+        ("device_config", "device_type", "cpu", "CUDA V2"),
+        ("scheduler_config", "async_scheduling", False, "async_scheduling"),
+        ("scheduler_config", "enable_chunked_prefill", True, "chunked_prefill"),
+        ("scheduler_config", "disable_hybrid_kv_cache_manager", True, "hybrid KV"),
+        ("model_config", "enforce_eager", False, "enforce_eager"),
+        ("model_config", "dtype", "torch.float16", "BF16"),
+        ("model_config", "quantization", "fp8", "quantization"),
+        ("cache_config", "cache_dtype", "fp8", "BF16"),
+        ("cache_config", "mamba_cache_dtype", "float16", "BF16"),
+        ("cache_config", "mamba_ssm_cache_dtype", "bfloat16", "FP32 SSM"),
+        ("cache_config", "use_replayssm", True, "ReplaySSM"),
+        ("cache_config", "enable_prefix_caching", True, "prefix caching"),
+    ],
+)
+def test_reject_unsupported_runtime(
+    monkeypatch: pytest.MonkeyPatch, section: str, field: str, value: object, error: str
+) -> None:
+    config = _config(monkeypatch)
+    setattr(getattr(config, section), field, value)
+    with pytest.raises(ValueError, match=error):
+        validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("field", "value", "error"),
+    [
+        ("max_decode_steps", 2, "max_decode_steps"),
+        ("beam_batch_sizes", [1, 2], "beam_batch_sizes"),
+        ("beam_graph_enabled", True, "graphs"),
+        ("prefill_graph_enabled", True, "graphs"),
+        ("dense_prefill", "fa2", "dense prefill"),
+        ("prefix_policy", "auto", "prefix caching"),
+    ],
+)
+def test_reject_unsupported_deployment(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: object, error: str
+) -> None:
+    config = _config(monkeypatch, deployment={field: value})
+    with pytest.raises(ValueError, match=error):
+        validate_gr_execution_config(config)
+
+
+def test_reject_mismatched_moe_architecture(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(monkeypatch, moe=True)
+    config.model_config.is_moe = False
+    with pytest.raises(ValueError, match="MoE configuration conflicts"):
+        get_local_beam_limits(config, CudaGRPlatform())
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_only_explicit_platform_support_allows_hybrid_beam(
+    monkeypatch: pytest.MonkeyPatch, moe: bool
+) -> None:
+    from tests.helpers.rocm_platform import RocmGRPlatform
+
+    config = _config(monkeypatch, moe=moe)
+
+    class UnsupportedPlatform(GRPlatform):  # type: ignore[misc]
+        device_type = "cuda"
+
+    for platform in (UnsupportedPlatform(), RocmGRPlatform()):
+        with pytest.raises(ValueError, match="does not support hybrid Beam"):
+            get_local_beam_limits(config, platform)
+
+    class VendorPlatform(GRPlatform):  # type: ignore[misc]
+        device_type = "vendor"
+
+        def get_hybrid_beam_execution_mode(self, vllm_config: Any, model_spec: Any) -> str:
+            assert model_spec.is_moe is moe
+            return "prefill_only"
+
+    config.device_config.device_type = "vendor"
+    config.model_config.dtype = "torch.float16"
+    limits = get_local_beam_limits(config, VendorPlatform())
+    validate_gr_execution_config(config, execution_mode=limits.execution_mode)
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_remote_frontend_uses_published_mode(monkeypatch: pytest.MonkeyPatch, moe: bool) -> None:
+    from vllm_gr.entrypoints.beam_search.input_processor import _validate_request
+
+    config = _config(monkeypatch, moe=moe)
+    limits = get_local_beam_limits(config, CudaGRPlatform())
+    config.additional_config["vllm_gr_limits"] = json.loads(json.dumps(asdict(limits)))
+    assert beam_limits(config).execution_mode == "prefill_only"
+
+    def unavailable() -> None:
+        raise AssertionError("the remote frontend must not discover a device plugin")
+
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", unavailable)
+    _validate_request(make_batch_request(1), config)
+
+
+@pytest.mark.parametrize("field", ["platform_class", "execution_mode"])  # type: ignore[misc]
+def test_execution_rechecks_local_limits(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    config = _config(monkeypatch)
+    snapshot = asdict(beam_limits(config))
+    config.additional_config["vllm_gr_limits"] = snapshot
+    verify_hybrid_beam_limits(config)
+    snapshot[field] = "default" if field == "execution_mode" else "another.platform"
+    with pytest.raises(ValueError, match="published limits"):
+        verify_hybrid_beam_limits(config)
+
+
+def test_old_snapshot_only_works_for_uniform_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(monkeypatch)
+    snapshot = asdict(beam_limits(config))
+    del snapshot["execution_mode"]
+    config.additional_config["vllm_gr_limits"] = snapshot
+    with pytest.raises(ValueError, match="uniform text decoder"):
+        validate_gr_execution_config(config)
+    config.model_config = SimpleNamespace(is_hybrid=False)
+    assert beam_limits(config).execution_mode == "default"
+    validate_gr_execution_config(config)
+    snapshot["execution_mode"] = "unknown"
+    with pytest.raises(ValueError, match="execution_mode"):
+        beam_limits(config)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "overrides",
+    [
+        {"dynamic_beam_widths": (2,)},
+        {"dynamic_beam_widths": (4,)},
+        {"per_parent_beam_widths": (4,)},
+        {"candidate_width": 8},
+        {"beam_width": 8},
+    ],
+)
+def test_prefill_only_checks_actual_search_width(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]
+) -> None:
+    config = _config(monkeypatch)
+    request = make_batch_request(1)
+    request = replace(
+        request, output_options=replace(request.output_options, num_return_sequences=2)
+    )
+    validate_gr_request(request, config=config)
+    with pytest.raises(ValueError, match="fixed beam_width"):
+        validate_gr_request(
+            replace(request, beam_params=replace(request.beam_params, **overrides)), config=config
+        )
+
+
+def test_prefill_only_rejects_user_kv_before_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(monkeypatch)
+    request = make_batch_request(1)
+    sampling_params = request.items[0].request.sampling_params
+    assert sampling_params is not None
+    sampling_params.extra_args = {"user_kv": {}}
+    with pytest.raises(ValueError, match="User KV"):
+        validate_gr_request(request, config=config)
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_driver_selects_mode_before_publication(monkeypatch: pytest.MonkeyPatch, moe: bool) -> None:
+    from vllm.config.compilation import CompilationMode
+
+    from vllm_gr.config.scheduler import GR_ASYNC_SCHEDULER
+    from vllm_gr.engine import arg_utils
+
+    config = _config(monkeypatch, moe=moe, deployment={"worker_decision": None})
+    args = SimpleNamespace(additional_config=config.additional_config.copy())
+    config.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
+    config.additional_config["vllm_gr_limits"] = {"execution_mode": "obsolete"}
+    monkeypatch.setattr(arg_utils, "origin_create_engine_config", lambda *args: config)
+    monkeypatch.setattr(arg_utils, "get_current_gr_platform", CudaGRPlatform)
+    engine_config = arg_utils.create_engine_config(args)
+    assert GRConfig.from_vllm_config(engine_config).beam_worker_decision is True
+    assert engine_config.scheduler_config.scheduler_cls == GR_ASYNC_SCHEDULER
+    assert engine_config.additional_config["vllm_gr_limits"]["execution_mode"] == "prefill_only"
+    verify_hybrid_beam_limits(engine_config)

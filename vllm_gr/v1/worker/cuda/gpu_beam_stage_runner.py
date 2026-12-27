@@ -493,7 +493,7 @@ class GPUBeamStageRunner:
         self.previous: GRStageMetadata | None = None
         self.pending: tuple[BeamDispatchExecution, int] | None = None
         # Facts proven once per session by ``get_stage_runner``; every Decode
-        # admission of this session re-uses them instead of re-deriving them.
+        # admission of this session reuses them instead of re-deriving them.
         self._dispatch_session: GRDispatchSession | None = None
         self._validated_dispatch: (
             tuple[Any, tuple[GRStageMetadata, ...], GRDispatchSession] | None
@@ -1350,19 +1350,34 @@ def get_stage_runner(
         )
     if (
         worker.model_config.is_encoder_decoder
-        or worker.model_config.is_hybrid
         or worker.supports_mm_inputs
         or getattr(worker, "lora_config", None) is not None
         or getattr(worker.vllm_config, "kv_transfer_config", None) is not None
     ):
         raise ValueError("persistent GR requires a text decoder without LoRA or KV transfer")
-    if len(worker.kv_cache_config.kv_cache_groups) != 1:
-        raise ValueError("persistent GR requires one uniform KV group")
     from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
 
-    layers = worker.compilation_config.static_forward_context
-    for group in worker.kv_cache_config.kv_cache_groups:
-        for name in group.layer_names:
+    if worker.model_config.is_hybrid:
+        if getattr(worker, "_gr_beam_kv_cache_mapping", None) is None:
+            raise ValueError("Hybrid Beam requires initialized KV cache bindings")
+        if (
+            for_startup_capture
+            or not worker.model_config.enforce_eager
+            or not unconstrained
+            or backend is not None
+            or m.kind is not GRStageKind.PREFILL
+            or m.beam_params.max_tokens != 1
+            or len(m.request_ids) != 1
+            or m.beam_params.dynamic_beam_widths is not None
+            or m.beam_params.per_parent_beam_widths is not None
+        ):
+            raise ValueError("Hybrid GR requires single-request, single-step eager Prefill")
+    else:
+        groups = worker.kv_cache_config.kv_cache_groups
+        if len(groups) != 1:
+            raise ValueError("persistent GR requires one uniform KV group")
+        layers = worker.compilation_config.static_forward_context
+        for name in groups[0].layer_names:
             impl = getattr(layers.get(name), "impl", None)
             if not isinstance(impl, BeamAttentionImpl):
                 raise ValueError(  # noqa: TRY004
