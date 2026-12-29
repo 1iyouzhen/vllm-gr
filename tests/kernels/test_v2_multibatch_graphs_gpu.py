@@ -115,10 +115,11 @@ def test_model_reload_retries_a_refused_decode_shape(monkeypatch: pytest.MonkeyP
         attention: Any,
         slots: Any,
         capture: bool,
+        **kwargs: Any,
     ) -> Any:
         if capture and refuse[0]:
             raise RuntimeError("operation not supported when stream is capturing")
-        return original(self, ids, positions, attention, slots, capture)
+        return original(self, ids, positions, attention, slots, capture, **kwargs)
 
     monkeypatch.setattr(CudaStageHooksV2, "forward_hidden", forward)
     slots = iter((0, 1))
@@ -224,10 +225,11 @@ def test_all_batches_capture_at_startup_and_reuse_storage(
         attention: Any,
         slots: Any,
         capture: bool,
+        **kwargs: Any,
     ) -> Any:
         if capture and refused is not None and ids.numel() == refused * 4:
             raise RuntimeError("operation not supported when stream is capturing")
-        return original(self, ids, positions, attention, slots, capture)
+        return original(self, ids, positions, attention, slots, capture, **kwargs)
 
     monkeypatch.setattr(CudaStageHooksV2, "forward_hidden", forward)
     assert capture_multibatch_forward(worker)
