@@ -57,8 +57,9 @@ See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
 
 Set `VLLM_GR_CUDA_CI_LAYERED=1` at the Buildkite build level to try
 [the layered CUDA recipe](../../../docker/Dockerfile.ci.candidate).
-The image builder, L4 jobs and CPU parity job use `vllm-gr-<commit>-layered`
-for the trial. Leave the flag unset for the original `vllm-gr-<commit>` image.
+The image builder, L4 jobs, CPU parity job and opt-in H100 calibration job
+(`h100_1`) use `vllm-gr-<commit>-layered` for the trial. Leave the flag unset
+for the original `vllm-gr-<commit>` image.
 Both builds can use the same image repository, including on retries. NPU
 builds ignore the flag.
 
@@ -353,8 +354,13 @@ value as `HF_TOKEN` when the job starts, after Buildkite merges build-level
 environment variables, so a stale scheduled token cannot replace the secret.
 Cluster admission must permit this alias before those jobs can start. The
 token only authorizes repositories granted to that account. It does not
-automatically unlock gated models. vLLM-GR has no H100 preset and its L4 jobs
-do not mount a shared host Hugging Face cache. NPU presets are unchanged.
+automatically unlock gated models. L4 jobs do not mount a shared host
+Hugging Face cache. NPU presets are unchanged.
+
+CUDA Ready still runs the required `Beam Search Performance Test` and
+`Decode benchmark` jobs on L4. Only the opt-in
+[Beam Search calibration](benchmark_acceptance.md) uses the `h100_1` preset.
+Set `VLLM_GR_CALIBRATE_H100=1` on a separate Buildkite build to run it.
 
 ### Rerun validation
 
