@@ -55,6 +55,8 @@ class V2RuntimeState:
 
     inputs: V2InputBuffers | None = None
     startup_failures: dict[int, str] | None = None
+    startup_shape_failures: dict[tuple[int, int], str] = field(default_factory=dict)
+    startup_captured_shapes: set[tuple[int, int]] | None = None
     runtime_failures: dict[tuple[int, ...], str] = field(default_factory=dict)
     capture_failed: bool = False
     capture_error: str | None = None
@@ -278,6 +280,32 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
     runner._gr_beam_kv_cache_mapping = mapping
 
 
+@dataclass(frozen=True, slots=True)
+class _TensorBinding:
+    addresses: tuple[int, ...]
+    layouts: tuple[Any, ...]
+    guard: Any
+
+
+def _check_binding(
+    tensors: tuple[torch.Tensor, ...], bound: _TensorBinding | None
+) -> _TensorBinding:
+    addresses = tuple(map(torch.Tensor.data_ptr, tensors))
+    if not addresses or (bound is not None and addresses != bound.addresses):
+        raise ValueError("captured Beam resource addresses or layouts changed")
+    if bound is not None and bound.guard is not None and bound.guard.check(*tensors):
+        return bound
+    # A guard can miss for reasons unrelated to storage, such as dispatch mode.
+    layouts = tuple((t.shape, t.stride(), t.dtype, t.device) for t in tensors)
+    if bound is not None:
+        if layouts != bound.layouts:
+            raise ValueError("captured Beam resource addresses or layouts changed")
+        return bound
+    from vllm_gr.v1.worker.cuda.beam_search_runner import make_beam_tensor_guard
+
+    return _TensorBinding(addresses, layouts, make_beam_tensor_guard(tensors))
+
+
 class V2BeamDecodeGraph(BeamDecodeGraph):
     """Reject replay after replacement of V2's captured storage or model."""
 
@@ -285,6 +313,9 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
         super().__init__(worker, width)
         self.input_buffers: V2InputBuffers | None = None
         self.runtime: V2RuntimeState | None = None
+        self._input_key: _TensorBinding | None = None
+        # All batches and prefix buckets of a width share one KV bank.
+        self._stage_pool_keys: dict[int, _TensorBinding] = {}
         # A retired graph must not keep the model's history allocation alive.
         workspace = getattr(worker, "_gr_onela_workspace", None)
         self._onela_ref = weakref.ref(workspace) if workspace is not None else None
@@ -307,6 +338,50 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
         if self.worker.model is not self.original_model and self.worker.model is not self.wrapper:
             raise RuntimeError("Beam graph model changed after capture")
 
+    def _check_stage_pool(self, context: Any, width: int) -> _TensorBinding:
+        # A lookup through get_stage_pools would recreate a missing bank.
+        pools = getattr(context, "_beam_width_pools", {}).get(width, ())
+        tensors = tuple(t for pool in pools for t in (pool.unshared_key, pool.unshared_value))
+        bound = self._stage_pool_keys.get(width)
+        return _check_binding(tensors, bound)
+
+    def _check_shared_inputs(self, context: Any) -> _TensorBinding:
+        inputs = self.input_buffers
+        assert inputs is not None
+        # All shapes borrow the same storage. Attention metadata views share
+        # the packed device buffer, and the KV write reads the current step.
+        tensors = (
+            inputs.input_ids,
+            inputs.positions,
+            inputs.slots,
+            inputs.execution_mask,
+            inputs.device,
+            context.decode_step_buf,
+        )
+        return _check_binding(tensors, self._input_key)
+
+    def validate_decode_storage(self, context: Any, widths: tuple[int, ...]) -> None:
+        """Check shared inputs and any captured sub-widths before allocating slots."""
+        self._check_context()
+        self._check_shared_inputs(context)
+        if not widths:
+            return
+        for width in self._stage_pool_keys.keys() & widths:
+            self._check_stage_pool(context, width)
+
+    def discard_selected(self) -> None:
+        super().discard_selected()
+        if not self._bindings:
+            self._input_key = None
+        width = self.signature.beam_width
+        if not any(sig.beam_width == width for sig in self._bindings):
+            self._stage_pool_keys.pop(width, None)
+
+    def clear(self) -> None:
+        super().clear()
+        self._stage_pool_keys.clear()
+        self._input_key = None
+
     def capture(self, forward: Callable[[bool], Any], *, persistent_install: bool) -> None:
         if self.runtime is None:
             self.runtime = get_v2_runtime(self.worker)
@@ -314,7 +389,15 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
         # Selecting an uncaptured shape must not rebind a graph registry whose
         # other shapes still borrow a previous generation, input set or model.
         self._check_runtime_binding()
+        context = self.worker._beam_context
+        inputs = self._check_shared_inputs(context)
+        width = self.signature.beam_width
+        # The capacity-width pool is already checked by BeamSearchRunner.
+        key = self._check_stage_pool(context, width) if width < context.max_beams else None
         super().capture(forward, persistent_install=persistent_install)
+        self._input_key = inputs
+        if key is not None:
+            self._stage_pool_keys[width] = key
 
 
 def _require_released_v2_runtime(runner: Any) -> None:
@@ -431,7 +514,7 @@ def capture_multibatch_forward(
 ) -> bool:
     """Publish configured V2 Decode shapes, with shape-local fallback."""
     from vllm_gr.v1.worker.cuda.gpu_stage_hooks import validate_stage_hooks_type
-    from vllm_gr.v1.worker.cuda.stage_capture import _capture_batches
+    from vllm_gr.v1.worker.cuda.stage_capture import _capture_batch_shapes
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
     from vllm_gr.v1.worker.gr_context import _get_gr_config
 
@@ -439,9 +522,17 @@ def capture_multibatch_forward(
         batches = startup_decode_batches(worker)
         if not batches:
             return False
+        cfg = _get_gr_config(worker)
+        max_width = cfg.beam_max_width
+        assert max_width is not None
+        # Hybrid Beam admits fixed widths only. Profiling and final capture
+        # must not synthesize dynamic requests for those workers.
+        capture_widths: tuple[int, ...] = (max_width,)
+        if cfg.beam_graph_widths and not getattr(worker.model_config, "is_hybrid", False):
+            capture_widths = tuple(sorted({max_width, *cfg.beam_graph_widths}, reverse=True))
+        total_shapes = len(batches) * len(capture_widths)
         runtime = get_v2_runtime(worker)
         if runtime.startup_failures is not None:
-            width = _get_gr_config(worker).beam_max_width
             owner = getattr(worker, "_gr_gpu_stage_runner", None)
             if owner is None or not owner.closed:
                 raise RuntimeError(
@@ -449,24 +540,40 @@ def capture_multibatch_forward(
                 )
             validate_stage_hooks_type(owner.hooks, CudaStageHooksV2)
             graph = getattr(worker, "_beam_decode_graph", None)
-            for batch in batches:
-                if batch not in runtime.startup_failures and (
-                    graph is None or not graph.select(batch, width).ready
-                ):
-                    raise RuntimeError("Published Decode graph is not ready")
-            return len(runtime.startup_failures) < len(batches)
+            failed_count = 0
+            for width in capture_widths:
+                for batch in batches:
+                    failed = (
+                        batch in runtime.startup_failures
+                        if width == max_width
+                        else (batch, width) in runtime.startup_shape_failures
+                    )
+                    if failed:
+                        failed_count += 1
+                    elif graph is None or not graph.select(batch, width).ready:
+                        raise RuntimeError("Published Decode graph is not ready")
+            return failed_count < total_shapes
         if getattr(worker, "_gr_gpu_stage_runner", None) is not None:
             raise RuntimeError(
                 "Asynchronous scheduling startup encountered an incomplete capture state"
             )
-        failures = _capture_batches(
+        failures, shape_failures = _capture_batch_shapes(
             worker,
             batches,
+            capture_widths,
+            max_width=max_width,
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
             log_radix_summary=not profile_only,
         )
         runtime.startup_failures = failures
-        runtime.capture_failed = len(failures) == len(batches)
-        runtime.capture_error = next(iter(failures.values()), None)
-        return len(failures) < len(batches)
+        runtime.startup_shape_failures = shape_failures
+        runtime.startup_captured_shapes = {
+            (batch, width)
+            for width in capture_widths
+            for batch in batches
+            if (batch, width) not in shape_failures
+        }
+        runtime.capture_failed = len(shape_failures) == total_shapes
+        runtime.capture_error = next(iter(shape_failures.values()), None)
+        return len(shape_failures) < total_shapes
