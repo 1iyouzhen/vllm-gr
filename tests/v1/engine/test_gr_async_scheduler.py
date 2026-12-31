@@ -5,26 +5,28 @@
 import asyncio
 from collections import deque
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, call
 
 import msgspec
+import numpy as np
 import pytest
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
-from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SingleTypeKVCacheManager
 from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreOutputs,
     EngineCoreRequest,
     FinishReason,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.request import Request
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from tests.helpers.gr_config import publish_test_limits, test_platform, worker_config
@@ -94,6 +96,7 @@ from vllm_gr.v1.engine.core_client import (
 from vllm_gr.v1.engine.core_client import (
     sync_mp_submit_gr_session,
 )
+from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 
@@ -149,6 +152,25 @@ def _acknowledge_retirement(scheduler, session):
     )
 
 
+def _checkpointed_groups(groups, alignment):
+    """Give GDN groups the native layout for prefix caching."""
+    result = []
+    for group in groups:
+        if group.manager_cls is MambaManager:
+            layers = {
+                name: MambaManager.layer_config(
+                    replace(spec, block_size=16),
+                    enable_prefix_caching=True,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=alignment,
+                )
+                for name, spec in group.kv_cache_specs.items()
+            }
+            group = KVCacheGroup.from_layers(layers)
+        result.append(group)
+    return result
+
+
 def _hybrid_scheduler(
     *,
     moe: bool,
@@ -156,6 +178,8 @@ def _hybrid_scheduler(
     max_steps: int = 1,
     num_blocks: int = 4,
     batch_sizes: tuple[int, ...] = (1,),
+    user_kv: bool = False,
+    checkpoint_alignment: int = 8,
 ):
     gr, _, _ = resolve_startup_config(
         {"attention-config": {"backend": "CUSTOM"}},
@@ -168,11 +192,23 @@ def _hybrid_scheduler(
             "beam_graph_enabled": False,
             "prefill_graph_enabled": False,
             "worker_decision": True,
+            **(
+                {
+                    "user_kv": {
+                        "enabled": True,
+                        "namespace": "test",
+                        "max_users": 2,
+                        "max_blocks": 8,
+                    }
+                }
+                if user_kv
+                else {}
+            ),
         },
     )
     native = _scheduler()
     native.scheduler_config.disable_hybrid_kv_cache_manager = False
-    native.cache_config.enable_prefix_caching = False
+    native.cache_config.enable_prefix_caching = user_kv
     native.cache_config.mamba_ssm_cache_dtype = "float32"
     config = worker_config(
         gr,
@@ -188,6 +224,8 @@ def _hybrid_scheduler(
         get_local_beam_limits(config, test_platform("cuda"))
     )
     groups = qwen35_groups(config.model_config)
+    if user_kv:
+        groups = _checkpointed_groups(groups, checkpoint_alignment)
     groups.insert(full_attention_group_id, groups.pop(1))
 
     class NativeScheduler(SimpleNamespace):
@@ -200,9 +238,9 @@ def _hybrid_scheduler(
                     num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
                 ),
                 max_model_len=256,
-                scheduler_block_size=256,
+                scheduler_block_size=16 if user_kv else 256,
                 hash_block_size=16,
-                enable_caching=False,
+                enable_caching=user_kv,
             )
 
         def finish_requests(self, request_ids, finished_status):
@@ -383,6 +421,312 @@ def test_hybrid_decode_reserves_lookahead_and_holds_all_groups_until_abort_drain
     assert not scheduler.is_gr_session_retired(session.session_id)
     _acknowledge_retirement(scheduler, session)
     assert scheduler.is_gr_session_retired(session.session_id)
+
+
+def _submit_hybrid_prefill(scheduler, operation, prompt, history, uid="a", max_tokens=3):
+    batch = make_batch_request(max_tokens, prompt_token_ids=prompt)
+    request = batch.items[0].request
+    ref = UserKVRef(uid, "v1", len(history), history_token_digest(history), operation)
+    request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
+    tokens = np.array(prompt, dtype=np.int32)
+    native = Request.from_engine_core_request(
+        msgspec.structs.replace(request, prompt_token_ids=tokens), None
+    )
+    native.gr_batch_request = batch
+    scheduler.requests = {native.request_id: native}
+    return add_gr_session(scheduler, batch), native
+
+
+def _allocate_hybrid_prefill(scheduler, operation, prompt, history, **options):
+    session, native = _submit_hybrid_prefill(scheduler, operation, prompt, history, **options)
+    return session, native, _allocate_submitted_prefill(scheduler, session, native)
+
+
+def _allocate_submitted_prefill(scheduler, session, native):
+    manager = scheduler.kv_cache_manager
+    with gr_admission(scheduler):
+        assert scheduler.max_num_scheduled_tokens > 0
+        blocks, computed, _ = manager.get_computed_blocks(native, None)
+        allocated = manager.allocate_slots(
+            native,
+            native.num_prompt_tokens - computed,
+            new_computed_blocks=blocks,
+            num_new_computed_tokens=computed,
+        )
+    assert allocated is not None
+    native.num_computed_tokens = native.num_prompt_tokens
+    scheduler.running = [native]
+    session._dispatch_records[0] = Mock()  # Prefill was issued.
+    return computed
+
+
+def _finish_hybrid_request(scheduler, session, native):
+    manager = scheduler.kv_cache_manager
+    # Decode must neither grow native blocks nor retire the prompt states.
+    before = manager.get_block_ids(native.request_id)
+    with gr_admission(scheduler):
+        assert manager.allocate_slots(native, 1) is manager.empty_kv_cache_blocks
+    assert manager.get_block_ids(native.request_id) == before
+    native.num_computed_tokens += 2
+    manager.cache_blocks(native, native.num_computed_tokens)
+    blocks = [block for group in manager.get_blocks(native.request_id).blocks for block in group]
+    manager.free(native)
+    assert all(block.block_hash is None for block in blocks)
+    scheduler.requests.clear()
+    scheduler.running.clear()
+    _release_owner(scheduler, session)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("full_attention_group_id", [0, 1, 2])
+def test_hybrid_user_kv_saves_and_resumes_states_with_attention_pages(
+    full_attention_group_id: int,
+) -> None:
+    scheduler = _hybrid_scheduler(
+        moe=False,
+        full_attention_group_id=full_attention_group_id,
+        max_steps=3,
+        num_blocks=20,
+        user_kv=True,
+    )
+    scheduler.max_num_scheduled_tokens = 4096
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    engine = SimpleNamespace(
+        scheduler=scheduler,
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
+    )
+    init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
+    cache = scheduler._gr_user_kv_cache
+    history = list(range(100, 130))
+    prompt = [*history, *range(10)]
+    state_groups = [i for i in range(3) if i != full_attention_group_id]
+
+    session, native, computed = _allocate_hybrid_prefill(scheduler, "populate", prompt, history)
+    assert computed == 0
+    checkpoints, retained = manager.take_mamba_prefill_checkpoints()
+    # The last multiple of 8 inside 30 history tokens, halfway into the second page.
+    assert {i: group[native.request_id][0] for i, group in checkpoints.items()} == dict.fromkeys(
+        state_groups, 24
+    )
+    pool.free_blocks(retained)
+    attention = manager.get_blocks(native.request_id).blocks[full_attention_group_id]
+    cache.stage(session.user_kv, native.request_id, tuple(b.block_id for b in attention))
+    assert cache.publish(session.user_kv)
+    saved = {*(b.block_id for b in attention[:2]), *(b.block_id for b in retained)}
+    _finish_hybrid_request(scheduler, session, native)
+    assert pool.get_num_free_blocks() == 19 - len(saved)
+
+    session, native, computed = _allocate_hybrid_prefill(
+        scheduler, "reuse", [*history, *range(50, 75)], history
+    )
+    assert computed == 24
+    copies, retained = manager.take_kv_cache_block_copies()
+    # The request writes private copies, never the shared page or the saved states.
+    assert {copy.src_block_id for copy in copies} == saved - {attention[0].block_id}
+    assert not {copy.dst_block_id for copy in copies} & saved
+    assert manager.take_mamba_prefill_checkpoints() == ({}, [])
+    pool.free_blocks(retained)
+    ids = manager.get_block_ids(native.request_id)
+    assert all(len(ids[i]) == 4 and ids[i][-1] not in saved | {0} for i in state_groups)
+    _finish_hybrid_request(scheduler, session, native)
+
+    assert pool.get_num_free_blocks() == 19 - len(saved)
+    assert cache.evict_idle()
+    assert pool.get_num_free_blocks() == 19
+
+
+@pytest.mark.l1
+def test_hybrid_user_kv_releases_unpublished_states_and_skips_one_token_suffix() -> None:
+    scheduler = _hybrid_scheduler(moe=False, max_steps=3, num_blocks=20, user_kv=True)
+    scheduler.max_num_scheduled_tokens = 4096
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    engine = SimpleNamespace(
+        scheduler=scheduler,
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
+    )
+    init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
+    cache = scheduler._gr_user_kv_cache
+    history = list(range(24))
+
+    session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", [*history, 1, 2], history)
+    pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    _finish_hybrid_request(scheduler, session, native)
+    assert pool.get_num_free_blocks() == 19
+
+    session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", [*history, 1, 2], history)
+    pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    attention = manager.get_block_ids(native.request_id)[1]
+    cache.stage(session.user_kv, native.request_id, tuple(attention))
+    assert cache.publish(session.user_kv)
+    _finish_hybrid_request(scheduler, session, native)
+    for suffix, expected in (([1], 0), ([1, 2], 24)):
+        session, native, computed = _allocate_hybrid_prefill(
+            scheduler, "reuse", [*history, *suffix], history
+        )
+        assert computed == expected
+        pool.free_blocks(manager.take_kv_cache_block_copies()[1])
+        _finish_hybrid_request(scheduler, session, native)
+
+    with pytest.raises(GRAdmissionError, match="state checkpoint"):
+        _allocate_hybrid_prefill(scheduler, "populate", list(range(7)), list(range(7)))
+
+
+def _hybrid_user_kv(num_blocks, *, max_blocks=8, max_model_len=256, checkpoint_alignment=8):
+    scheduler = _hybrid_scheduler(
+        moe=False,
+        max_steps=3,
+        num_blocks=num_blocks,
+        user_kv=True,
+        checkpoint_alignment=checkpoint_alignment,
+    )
+    scheduler.max_num_scheduled_tokens = 4096
+    scheduler.kv_cache_manager.max_model_len = max_model_len
+    engine = SimpleNamespace(
+        scheduler=scheduler,
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
+    )
+    config = GRConfig.from_vllm_config(scheduler.vllm_config)
+    config = replace(config, user_kv=replace(config.user_kv, max_blocks=max_blocks))
+    init_user_kv_cache(engine, config)
+    return scheduler, scheduler._gr_user_kv_cache
+
+
+def _save_hybrid_history(scheduler, prompt, history, **options):
+    session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", prompt, history, **options)
+    manager = scheduler.kv_cache_manager
+    manager.block_pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    attention = manager.get_block_ids(native.request_id)[1]
+    cache = scheduler._gr_user_kv_cache
+    cache.stage(session.user_kv, native.request_id, tuple(attention))
+    assert cache.publish(session.user_kv)
+    _finish_hybrid_request(scheduler, session, native)
+
+
+@pytest.mark.l1
+def test_hybrid_user_kv_startup_requires_room_for_one_history() -> None:
+    # States are saved every 8 tokens. One history takes 1 attention page and 2 states.
+    with pytest.raises(ValueError, match="needs 3 blocks"):
+        _hybrid_user_kv(20, max_blocks=2)
+    with pytest.raises(ValueError, match="max_model_len >= 11, got 10"):
+        _hybrid_user_kv(20, max_model_len=10)
+    # Populate needs 1 page, 2 final states and 2 checkpoints. Reuse pins the
+    # 3 history blocks and copies each one. The null block is not usable.
+    for num_blocks in (5, 6):
+        with pytest.raises(ValueError, match="needs 6 native KV blocks"):
+            _hybrid_user_kv(num_blocks, max_blocks=3, max_model_len=11)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("num_blocks", [7, 20])
+def test_hybrid_user_kv_smallest_limits_save_and_reuse_a_history(num_blocks: int) -> None:
+    scheduler, cache = _hybrid_user_kv(num_blocks, max_blocks=3, max_model_len=11)
+    history = list(range(8))
+    _save_hybrid_history(scheduler, [*history, 1], history, max_tokens=1)
+    assert len(cache._entries) == 1
+    _, _, computed = _allocate_hybrid_prefill(
+        scheduler, "reuse", [*history, 1, 2], history, max_tokens=1
+    )
+    assert computed == 8
+
+
+@pytest.mark.l1
+def test_hybrid_user_kv_keeps_the_longest_checkpoint_of_one_history() -> None:
+    scheduler, cache = _hybrid_user_kv(40, max_blocks=10, checkpoint_alignment=64)
+    pool = scheduler.kv_cache_manager.block_pool
+    history = list(range(128))
+    snapshots = []
+    # A checkpoint falls strictly inside the prompt, so 128 tokens can save only 64.
+    for prompt_length, saved_tokens in ((128, 64), (130, 128), (128, 128)):
+        _save_hybrid_history(scheduler, list(range(prompt_length)), history)
+        (saved,) = cache._entries.values()
+        snapshots.append([block.block_id for block in saved.blocks])
+        # One attention page per 16 tokens and 2 states. Everything else is free again.
+        assert len(saved.blocks) == cache._resident_blocks == saved_tokens // 16 + 2
+        assert all(block.ref_cnt == 1 for block in saved.blocks)
+        assert pool.get_num_free_blocks() == 39 - len(saved.blocks)
+
+        session, native, computed = _allocate_hybrid_prefill(
+            scheduler, "reuse", list(range(130)), history
+        )
+        assert computed == saved_tokens
+        pool.free_blocks(scheduler.kv_cache_manager.take_kv_cache_block_copies()[1])
+        _finish_hybrid_request(scheduler, session, native)
+    assert snapshots[2] == snapshots[1]
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("other_history", [False, True])
+def test_hybrid_user_kv_counts_each_state_checkpoint_once(other_history: bool) -> None:
+    # 6 attention pages, 2 final states and 2 checkpoints. The other history holds 4 blocks.
+    needed = 10 + 4 * other_history
+    history = list(range(30))
+    prompt = [*history, *range(100, 152)]
+    scheduler, cache = _hybrid_user_kv(needed + 1)
+    if other_history:
+        _save_hybrid_history(scheduler, list(range(26)), list(range(24)), uid="b")
+    _allocate_hybrid_prefill(scheduler, "populate", prompt, history)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    assert len(cache._entries) == other_history
+    # Native requests keep their own checkpoints.
+    states = [scheduler.kv_cache_manager.coordinator.single_type_managers[i] for i in (0, 2)]
+    assert all(group.has_prefill_checkpoint_blocks for group in states)
+
+    if not other_history:
+        scheduler, _ = _hybrid_user_kv(needed)
+        session, _ = _submit_hybrid_prefill(scheduler, "populate", prompt, history)
+        with gr_admission(scheduler):
+            assert scheduler.max_num_scheduled_tokens == 0
+        assert session.terminal_result_pending
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("num_blocks", "outcome"), [(14, "hit"), (13, "cold")], ids=["hit-fits", "one-block-short"]
+)
+def test_hybrid_user_kv_runs_cold_when_only_the_hit_exceeds_capacity(
+    num_blocks: int, outcome: str
+) -> None:
+    scheduler, cache = _hybrid_user_kv(num_blocks)
+    pool = scheduler.kv_cache_manager.block_pool
+    history = list(range(24))
+    _save_hybrid_history(scheduler, [*history, 1, 2], history)
+    prompt = [*history, *range(100, 158)]
+    session, native = _submit_hybrid_prefill(scheduler, "reuse", prompt, history)
+    if outcome == "hit":
+        assert _allocate_submitted_prefill(scheduler, session, native) == 24
+        assert pool.get_num_free_blocks() == 0
+        assert len(cache._entries) == 1
+        return
+    with gr_admission(scheduler):
+        assert scheduler.max_num_scheduled_tokens == 0
+    assert session.user_kv.retry_cold_prefill and not session.terminal_result_pending
+    assert not cache._entries and pool.get_num_free_blocks() == num_blocks - 1
+    assert _allocate_submitted_prefill(scheduler, session, native) == 0
+    assert pool.get_num_free_blocks() == num_blocks - 1 - 8
+    _finish_hybrid_request(scheduler, session, native)
+    assert pool.get_num_free_blocks() == num_blocks - 1
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("reason", ["kv-capacity", "token-budget", "borrowed-history"])
+def test_hybrid_user_kv_keeps_history_when_cold_prefill_cannot_run(reason: str) -> None:
+    scheduler, cache = _hybrid_user_kv(13)
+    history = list(range(24))
+    _save_hybrid_history(scheduler, [*history, 1, 2], history)
+    # 12 blocks are usable. A full Prefill needs 8 for 58 new tokens and 14 for 151.
+    prompt = [*history, *range(100, 251 if reason == "kv-capacity" else 158)]
+    if reason == "token-budget":
+        scheduler.scheduler_config.max_num_batched_tokens = 81
+    elif reason == "borrowed-history":
+        (saved,) = cache._entries.values()
+        scheduler.kv_cache_manager.block_pool.touch(saved.states)
+    session, _ = _submit_hybrid_prefill(scheduler, "reuse", prompt, history)
+    with gr_admission(scheduler):
+        assert scheduler.max_num_scheduled_tokens == 0
+    assert session.terminal_result_pending and not session.user_kv.retry_cold_prefill
+    assert len(cache._entries) == 1
 
 
 @pytest.mark.l1

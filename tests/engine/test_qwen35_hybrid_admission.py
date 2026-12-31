@@ -15,7 +15,7 @@ from tests.helpers.cuda_platform import CudaGRPlatform
 from tests.helpers.gr_config import SchedulerConfigStub, fixed_beam_mapping
 from tests.helpers.qwen35_kv import qwen35_model_config
 from vllm_gr.config import GRConfig
-from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.config.execution import validate_gr_execution_config, validate_user_kv_startup
 from vllm_gr.config.parser import resolve_startup_config
 from vllm_gr.models import get_beam_model_spec
 from vllm_gr.platforms.interface import GRPlatform
@@ -405,6 +405,103 @@ def test_hybrid_rejects_user_kv_before_registration(
     sampling_params.extra_args = {"user_kv": {}}
     with pytest.raises(ValueError, match="User KV"):
         validate_gr_request(request, config=config)
+    validate_gr_request(
+        request, config=_user_kv_config(monkeypatch, deployment={"max_decode_steps": max_steps})
+    )
+
+
+def _user_kv_config(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    moe: bool = False,
+    deployment: dict[str, object] | None = None,
+) -> SimpleNamespace:
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    user_kv = {"enabled": True, "namespace": "test", "max_users": 1, "max_blocks": 8}
+    config = _config(
+        monkeypatch,
+        moe=moe,
+        deployment={"max_decode_steps": 3, "user_kv": user_kv, **(deployment or {})},
+    )
+    config.cache_config.enable_prefix_caching = True
+    return config
+
+
+def test_hybrid_user_kv_requires_batch_invariant_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _user_kv_config(monkeypatch)
+    validate_user_kv_startup(config, CudaGRPlatform())
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
+        validate_user_kv_startup(config, CudaGRPlatform())
+
+
+def test_hybrid_user_kv_requires_prefix_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _user_kv_config(monkeypatch)
+    config.cache_config.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="enable_prefix_caching=True"):
+        validate_user_kv_startup(config, CudaGRPlatform())
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("field", "value", "error"),
+    [
+        ("prefix_policy", "auto", "prefix_policy"),
+        ("beam_batch_sizes", [2], "requires 1 in gr.beam_batch_sizes"),
+    ],
+)
+def test_hybrid_user_kv_keeps_deployment_limits(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: object, error: str
+) -> None:
+    config = _user_kv_config(monkeypatch, deployment={field: value})
+    with pytest.raises(ValueError, match=error):
+        validate_user_kv_startup(config, CudaGRPlatform())
+
+
+def test_hybrid_user_kv_rejects_decode_graphs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    config = _user_kv_config(monkeypatch, deployment={"beam_graph_enabled": True})
+    config.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+    )
+    # Eager mode takes precedence over the Beam graph switch.
+    validate_user_kv_startup(config, CudaGRPlatform())
+    config.model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="User KV requires enforce_eager=True"):
+        validate_user_kv_startup(config, CudaGRPlatform())
+
+
+def test_hybrid_user_kv_allows_larger_batches_for_other_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _user_kv_config(monkeypatch, deployment={"beam_batch_sizes": [1, 2]})
+    validate_user_kv_startup(config, CudaGRPlatform())
+    validate_gr_request(make_multi_batch_request(3), config=config)
+
+
+def test_hybrid_user_kv_rejects_moe_and_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="dense model"):
+        validate_user_kv_startup(_user_kv_config(monkeypatch, moe=True), CudaGRPlatform())
+    table = fixed_beam_mapping("/tmp/table.safetensors")["gr"]["constraint_table"]
+    deployment: dict[str, object] = {
+        "beam_width": [4] * 3,
+        "candidate_width": [4] * 3,
+        "constraint_mode": "table",
+        "constraint_table": {**table, "backend": "cuda"},
+    }
+    with pytest.raises(ValueError, match="constraint_mode='none'"):
+        validate_user_kv_startup(
+            _user_kv_config(monkeypatch, deployment=deployment), CudaGRPlatform()
+        )
+
+
+def test_hybrid_user_kv_requires_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    class UnsupportedPlatform(GRPlatform):  # type: ignore[misc]
+        def validate_user_kv_startup(self, config: Any) -> None:
+            """Accept uniform models only."""
+
+    with pytest.raises(ValueError, match="Hybrid Beam does not support User KV"):
+        validate_user_kv_startup(_user_kv_config(monkeypatch), UnsupportedPlatform())
 
 
 @pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
