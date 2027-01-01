@@ -157,7 +157,7 @@ followed by a newline (LF). File paths, request metadata and unused rows
 do not affect the digest. Compare constraint and tokenizer digests separately.
 
 Each measured round records the original request latencies and interpolates
-p50 and p95 linearly across its sorted samples. The top-level percentile
+p50, p95 and p99 linearly across its sorted samples. The top-level percentile
 medians are medians across measured rounds. Warmup and profiler runs are
 excluded.
 

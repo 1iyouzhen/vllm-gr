@@ -104,6 +104,7 @@ def _metric_summaries(runs: list[dict[str, Any]]) -> dict[str, Any]:
         "output_normalization_ms",
         "request_latency_ms_p50",
         "request_latency_ms_p95",
+        "request_latency_ms_p99",
         "qps",
         "generated_tokens_per_s",
         "beam_candidates_per_s",
@@ -442,6 +443,7 @@ def _run_once(
         "request_latencies_ms": request_latencies_ms,
         "request_latency_ms_p50": _percentile(request_latencies_ms, 0.50),
         "request_latency_ms_p95": _percentile(request_latencies_ms, 0.95),
+        "request_latency_ms_p99": _percentile(request_latencies_ms, 0.99),
         "output_normalization_ms": output_normalization_ms,
         "outputs": normalized,
     }
