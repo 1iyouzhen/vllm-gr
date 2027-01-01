@@ -136,10 +136,10 @@ def _checkpoint_dispatch_error(
 ) -> str | None:
     # A managed Prefill owns the whole step. Even an extra export could
     # overwrite a block that belongs to another history.
-    if state.ref.operation == "reuse":
+    if state.ref.operation == "reuse" or state.retained is not None:
         if exports is None or (isinstance(exports, dict) and not exports):
             return None
-        return "Unexpected GDN checkpoint export on user_kv reuse"
+        return f"Unexpected GDN checkpoint export on user_kv {state.ref.operation}"
     if len(state.checkpoints) != len(state_group_ids):
         return "Missing GDN checkpoint reservations"
     if (
@@ -359,8 +359,14 @@ class NativeKVAdapter:
         if plan is not None:
             self.failed_prefill = result is None
             if plan.checkpoint_groups and result is not None:
-                assert user_kv is not None and user_kv.source is None and not user_kv.checkpoints
-                user_kv.checkpoints = reserve_checkpoints(
-                    self.manager, request.request_id, plan.checkpoint_groups, plan.checkpoint_tokens
-                )
+                assert user_kv is not None
+                # Keep the export budget through admission and every allocation retry.
+                # Either can evict the history that would make this export redundant.
+                if not cache.retain_if_covered(user_kv):
+                    user_kv.checkpoints = reserve_checkpoints(
+                        self.manager,
+                        request.request_id,
+                        plan.checkpoint_groups,
+                        plan.checkpoint_tokens,
+                    )
         return result

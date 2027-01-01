@@ -273,6 +273,12 @@ shared pins once, separately from new blocks and native copy-on-write costs.
 The adapter checks the directory epoch and source identity before allocation.
 A stale attempt yields to a new plan on the next pass.
 
+A repeated hybrid `populate` includes the full export budget in admission and
+every native allocation attempt. If an equal or longer checkpoint for the same
+history version survives LRU eviction, the adapter pins it after allocation,
+skips the detached destinations and rejects unexpected exports. Cleanup
+releases the pins on success, failure or cancellation.
+
 The adapter retries allocation after the directory reclaims idle history.
 If an idle hit pins unused pages and blocks
 the first Prefill allocation, the scheduler may reclaim the hit and try one

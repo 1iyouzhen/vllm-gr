@@ -568,6 +568,11 @@ remain. Each history uses its attention pages plus one block per GDN group from
 cache is too small to save and reuse the shortest possible history. Beam
 requests do not read or fill the native prefix cache.
 
+Repeating `populate` still computes the full prompt. The scheduler budgets
+space for a new export and evicts idle histories in the usual LRU order.
+After allocation, it skips the export only if an equal or longer checkpoint
+for the same history version is still resident.
+
 The [integration test](../../tests/e2e/test_qwen35_hybrid_user_kv_gpu.py) compares
 ordered item IDs and scores with a full Prefill in a separate process.
 

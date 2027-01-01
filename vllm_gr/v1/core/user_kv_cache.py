@@ -69,6 +69,9 @@ class _History:
     def blocks(self) -> tuple[KVCacheBlock, ...]:
         return self.pages + self.states
 
+    def covers(self, ref: UserKVRef, tokens: int) -> bool:
+        return self.ref == ref and self.tokens >= tokens
+
 
 @dataclass(slots=True)
 class UserKVSessionState:
@@ -81,6 +84,8 @@ class UserKVSessionState:
     pending: _History | None = None
     checkpoints: tuple[KVCacheBlock, ...] = ()
     retry_cold_prefill: bool = False
+    # Session-owned pin on a published snapshot until the Worker retires.
+    retained: _History | None = None
 
 
 class UserKVCache:
@@ -178,6 +183,21 @@ class UserKVCache:
             and plan.checkpoint_tokens == state.saved_tokens
         )
 
+    def retain_if_covered(self, state: UserKVSessionState) -> bool:
+        """Pin the history that publish() would keep after normal allocation."""
+        assert state.ref.operation == "populate"
+        assert state.retained is None and state.source is None and not state.checkpoints
+        history = self._entries.get(state.key)
+        if (
+            state.epoch != self.epoch
+            or history is None
+            or not history.covers(state.ref, state.saved_tokens)
+        ):
+            return False
+        self.manager.block_pool.touch(history.blocks)
+        state.retained = history
+        return True
+
     def record_hit(self, state: UserKVSessionState) -> None:
         if state.source is not None:
             self._entries.move_to_end(state.key)
@@ -185,6 +205,8 @@ class UserKVCache:
     def stage(
         self, state: UserKVSessionState, request_id: str, dispatched_ids: tuple[int, ...]
     ) -> None:
+        if state.retained is not None:
+            return
         pages = cdiv(state.saved_tokens, self.block_size)
         groups = self.manager.get_blocks(request_id).blocks
         blocks = tuple(groups[self.layout.attention_group_id][:pages])
@@ -245,15 +267,18 @@ class UserKVCache:
         return True
 
     def publish(self, state: UserKVSessionState) -> bool:
-        pending = state.pending
-        if pending is None or state.epoch != self.epoch:
+        if state.epoch != self.epoch:
             return False
         previous = self._entries.get(state.key)
-        if (
-            previous is not None
-            and previous.ref == pending.ref
-            and previous.tokens >= pending.tokens
-        ):
+        if state.retained is not None:
+            if previous is not state.retained:
+                return False
+            self._entries.move_to_end(state.key)
+            return True
+        pending = state.pending
+        if pending is None:
+            return False
+        if previous is not None and previous.covers(pending.ref, pending.tokens):
             self._release_pending(state)
             self._entries.move_to_end(state.key)
             return True
@@ -289,6 +314,9 @@ class UserKVCache:
 
     def release(self, state: UserKVSessionState) -> None:
         self._release_pending(state)
+        if state.retained is not None:
+            self.manager.block_pool.free_blocks(reversed(state.retained.blocks))
+            state.retained = None
         if state.checkpoints:
             self.manager.block_pool.free_blocks(state.checkpoints)
             state.checkpoints = ()

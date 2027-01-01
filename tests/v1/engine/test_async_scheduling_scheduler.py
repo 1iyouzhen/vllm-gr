@@ -885,7 +885,7 @@ def test_prefix_cache_hit_reuses_only_full_prompt_blocks(scheduler):
     assert len(scheduler.kv_cache_manager.get_blocks("B").blocks[0]) == 3
 
 
-def _hybrid_checkpoint_scheduler(tmp_path):
+def _hybrid_checkpoint_scheduler(tmp_path, *, usable=19, alignment=8, max_blocks=8, max_len=64):
     """Bind the native host scheduler to the Qwen3.5 cache layout."""
     from tests.helpers.qwen35_kv import (
         checkpointed_groups,
@@ -902,13 +902,16 @@ def _hybrid_checkpoint_scheduler(tmp_path):
         "enabled": True,
         "namespace": "test",
         "max_users": 2,
-        "max_blocks": 8,
+        "max_blocks": max_blocks,
     }
+    config.model_config.max_model_len = max_len
+    config.scheduler_config.max_num_batched_tokens = max_len
+    config.scheduler_config.max_num_scheduled_tokens = max_len
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.attention_config.use_non_causal = False
-    config.cache_config.num_gpu_blocks = kv.num_blocks = 20
+    config.cache_config.num_gpu_blocks = kv.num_blocks = usable + 1
     model = qwen35_model_config()
-    kv.kv_cache_groups = checkpointed_groups(qwen35_groups(model), alignment=8)
+    kv.kv_cache_groups = checkpointed_groups(qwen35_groups(model), alignment=alignment)
     select_gr_scheduler(config)
     scheduler = config.scheduler_config.get_scheduler_cls()(config, kv, structured, block_size=16)
     scheduler.beam_kv_cache_mapping = get_beam_kv_cache_mapping(get_beam_model_spec(model), kv)
@@ -917,11 +920,13 @@ def _hybrid_checkpoint_scheduler(tmp_path):
     return scheduler
 
 
-def _submit_checkpoint_request(scheduler, name, version, operation, steps=1):
+def _submit_checkpoint_request(
+    scheduler, name, version, operation, steps=1, *, prompt=40, history=30
+):
     from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 
-    request = _beam_request(name, prompt=40, n=steps)
-    ref = UserKVRef("a", version, 30, history_token_digest([1] * 30), operation)
+    request = _beam_request(name, prompt=prompt, n=steps)
+    ref = UserKVRef("a", version, history, history_token_digest([1] * history), operation)
     request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
     scheduler.add_request(request)
     return scheduler._gr_v1_sessions[name]
@@ -991,6 +996,107 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps):
     scheduler.update_from_output(reuse, worker_receipt(scheduler, reuse))
     assert not scheduler.has_requests()
     assert cache.evict_idle()
+    assert pool.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("usable", [21, 22, 23])
+@pytest.mark.parametrize("probe", [128, 129, 130])
+def test_repeated_populate_preserves_history_selection(tmp_path, usable, probe):
+    from tests.v1.engine.test_gr_admission_queue import worker_receipt
+
+    scheduler = _hybrid_checkpoint_scheduler(
+        tmp_path, usable=usable, alignment=64, max_blocks=10, max_len=256
+    )
+    pool = scheduler.kv_cache_manager.block_pool
+
+    def run(name, operation, prompt):
+        _submit_checkpoint_request(
+            scheduler, name, "v1", operation, steps=3, prompt=prompt, history=128
+        )
+        prefill = scheduler.schedule()
+        output = prefill
+        for stage in range(3):
+            if stage:
+                output = scheduler.schedule()
+            result = scheduler.update_from_output(output, worker_receipt(scheduler, output))
+        (terminal,) = [o for group in result.values() for o in group.outputs]
+        assert terminal.kv_transfer_params["gr_batch_result"].failure is None
+        assert not scheduler.has_requests()
+        return prompt - prefill.num_scheduled_tokens[name], len(
+            prefill.mamba_prefill_checkpoints or {}
+        )
+
+    # The original allocation needs 11 live blocks plus two export destinations.
+    # Below 23 usable blocks the 10-block snapshot is evicted before allocation.
+    assert run("seed", "populate", 130) == (0, 2)
+    assert run("repeat", "populate", 128) == (0, 2 if usable < 23 else 0)
+    expected = 64 if usable < 23 else (128 if probe == 130 else 0)
+    assert run("read", "reuse", probe) == (expected, 0)
+    assert scheduler.reset_prefix_cache()
+    assert pool.get_num_free_blocks() == usable
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("outcome", ["success", "cancel", "unexpected-export"])
+def test_repeated_populate_protects_checkpoint_until_retirement(tmp_path, monkeypatch, outcome):
+    from tests.v1.engine.test_gr_admission_queue import worker_receipt
+
+    scheduler = _hybrid_checkpoint_scheduler(tmp_path)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    cache = scheduler._gr_user_kv_cache
+    initial_free = pool.get_num_free_blocks()
+    _submit_checkpoint_request(scheduler, "first", "v1", "populate")
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, worker_receipt(scheduler, first))
+    (original,) = cache._entries.values()
+    saved_free = pool.get_num_free_blocks()
+
+    take = manager.take_mamba_prefill_checkpoints
+
+    def check_no_export():
+        exports, retained = take()
+        assert not exports and not retained
+        if outcome == "unexpected-export":
+            exports[0] = {"again": (24, original.states[0].block_id)}
+        return exports, retained
+
+    session = _submit_checkpoint_request(scheduler, "again", "v1", "populate")
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "take_mamba_prefill_checkpoints", check_no_export)
+        repeat = scheduler.schedule()
+    assert repeat.num_scheduled_tokens == {"again": 40}
+    assert repeat.mamba_prefill_checkpoints is None
+    assert not session.user_kv.checkpoints and not cache.evict_idle()
+    if outcome == "cancel":
+        scheduler.finish_requests("again", RequestStatus.FINISHED_ABORTED)
+
+    # Even a successful terminal receipt cannot release the history before retirement.
+    scheduler.update_from_output(repeat, _successful_stage_receipt(repeat))
+    assert session.user_kv.pending is None
+    retirement = scheduler.schedule()
+    assert not cache.evict_idle() and not scheduler.reset_prefix_cache()
+    final = scheduler.update_from_output(retirement, release_receipt(retirement))
+    outputs = [out for client in final.values() for out in client.outputs]
+    if outcome == "cancel":
+        assert not outputs
+    else:
+        (output,) = outputs
+        failure = output.kv_transfer_params["gr_batch_result"].failure
+        if outcome == "success":
+            assert failure is None
+        else:
+            assert failure.code == "user_kv_checkpoint"
+    assert cache._entries[session.user_kv.key] is original
+    assert all(block.ref_cnt == 1 for block in original.blocks)
+    assert pool.get_num_free_blocks() == saved_free
+
+    _submit_checkpoint_request(scheduler, "next", "v1", "reuse")
+    reuse = scheduler.schedule()
+    assert reuse.num_scheduled_tokens == {"next": 16}
+    scheduler.update_from_output(reuse, worker_receipt(scheduler, reuse))
+    assert scheduler.reset_prefix_cache()
     assert pool.get_num_free_blocks() == initial_free
 
 
