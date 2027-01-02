@@ -14,6 +14,7 @@ if CUDA_AVAILABLE:
     from vllm_gr.ops.cuda.onela_gdn import (
         OneLAHistory,
         _onela_gdn_decode_bound,
+        _select_v_tiling,
         onela_gdn_decode,
     )
 
@@ -82,6 +83,9 @@ def _native_decode(
         (2, 6, 64, 96, (4, 2, 4, 3, 5, 2, 1)),
         (1, 2, 80, 65, (3, 5, 1)),
         (4, 8, 128, 128, (2, 4, 3, 5, 2, 6, 1, 3)),
+        (16, 32, 128, 128, (65, 65)),  # Exercises BV=8, NV=8 V-subtiling.
+        (16, 32, 128, 128, (128, 128)),  # Crosses rows * hv >= 8192 into BV=8, NV=16.
+        (16, 32, 80, 65, (65, 65)),  # NV=8 with non-multiple K and V tail masking.
     ],
 )
 def test_replay(hk: int, hv: int, k: int, v: int, widths: tuple[int, ...]) -> None:
@@ -344,14 +348,23 @@ def test_graph_replay(hk: int, hv: int) -> None:
             assert torch.equal(actual, wanted)
 
 
+@pytest.mark.parametrize("fused_raw_append", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "width,capacity,k,v",
-    [(32, 32, 128, 128), (33, 33, 128, 128), (5, 5, 80, 65), (7, 20, 128, 128)],
+    [
+        (32, 32, 128, 128),
+        (33, 33, 128, 128),
+        (5, 5, 80, 65),
+        (7, 20, 128, 128),
+        (65, 96, 128, 128),
+    ],
 )
-def test_graph_replay_device_progress(width: int, capacity: int, k: int, v: int) -> None:
+def test_graph_replay_device_progress(
+    width: int, capacity: int, k: int, v: int, fused_raw_append: bool
+) -> None:
     """Reuse one graph across long and short sessions without clearing stale history."""
     torch.manual_seed(197)
-    # Exercise both sides of the 64-row tile threshold and partial K/V tiles.
+    # Exercise both sides of the tiling thresholds, spare Beam capacity, and partial K/V tiles.
     batch, depth, hk, hv = 2, 6, 2, 4
     rows, channels = batch * width, 2 * hk * k + hv * v
     prompt_slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
@@ -369,7 +382,13 @@ def test_graph_replay_device_progress(width: int, capacity: int, k: int, v: int)
 
     def decode() -> torch.Tensor:
         mixed = _onela_conv1d_bound(
-            *conv, records.raw, paths, active, prompt_slots=prompt_slots, progress=progress
+            *conv,
+            records.raw,
+            paths,
+            active,
+            prompt_slots=prompt_slots,
+            progress=progress,
+            append_raw=fused_raw_append,
         )
         _onela_gdn_decode_bound(
             state,
@@ -381,6 +400,7 @@ def test_graph_replay_device_progress(width: int, capacity: int, k: int, v: int)
             out,
             prompt_slots=prompt_slots,
             progress=progress,
+            copy_raw=not fused_raw_append,
         )
         return mixed
 
@@ -487,3 +507,53 @@ def test_reject_invalid_groups(hk: int, hv: int) -> None:
             mixed.new_empty(2, hv, 128),
             prompt_slots=torch.ones(1, device="cuda", dtype=torch.int32),
         )
+
+
+def test_v_subtile_selection_and_invalid_paths() -> None:
+    """Exercise BV=8 V-subtiling thresholds, masked rows and invalid ancestors."""
+    assert _select_v_tiling(31, 16, 128) == (8, 1)
+    assert _select_v_tiling(32, 16, 128) == (8, 4)
+    assert _select_v_tiling(20, 32, 128) == (8, 4)
+    assert _select_v_tiling(128, 16, 128) == (8, 4)
+    assert _select_v_tiling(128, 32, 128) == (8, 8)
+    assert _select_v_tiling(256, 32, 128) == (8, 16)
+    assert _select_v_tiling(128, 32, 65) == (8, 8)
+    assert _select_v_tiling(128, 32, 32) == (8, 4)
+    assert _select_v_tiling(128, 32, 16) == (8, 1)
+
+    batch, width, hk, hv, k, v = 2, 65, 16, 32, 128, 128
+    rows, channels = batch * width, 2 * hk * k + hv * v
+    records = _history(2, batch, width, hk, hv, k, v)
+    paths = torch.zeros(batch, width, 1, device="cuda", dtype=torch.int32)
+    paths[0, 1, 0] = -1
+    paths[1, 2, 0] = width
+    active = torch.ones(batch, width, dtype=torch.bool, device="cuda")
+    active[:, 0] = False
+    prompt_slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    state = torch.zeros(3, hv, v, k, device="cuda")
+    mixed, raw = _rand(rows, channels), _rand(rows, channels)
+    out = raw.new_empty(rows, hv, v)
+    onela_gdn_decode(
+        state,
+        mixed,
+        raw,
+        _rand(rows, hv),
+        _rand(rows, hv),
+        _rand(hv).float(),
+        _rand(hv),
+        records,
+        paths,
+        active,
+        out,
+        prompt_slots=prompt_slots,
+    )
+    out_view = out.view(batch, width, hv, v)
+    assert not out_view[:, 0].count_nonzero()
+    assert out_view[0, 1].isnan().all()
+    assert out_view[1, 2].isnan().all()
+    assert out_view[0, 2:].isfinite().all()
+    assert out_view[1, 1].isfinite().all()
+    assert (records.raw[1, :, 0] == 17).all()
+    assert (records.raw[1, 0, 1] == 17).all()
+    assert (records.raw[1, 1, 2] == 17).all()
+    assert torch.equal(records.raw[1, 0, 2:], raw.view(batch, width, -1)[0, 2:])

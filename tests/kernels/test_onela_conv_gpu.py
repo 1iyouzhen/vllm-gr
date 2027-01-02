@@ -8,7 +8,11 @@ import pytest
 import torch
 
 from vllm_gr.constraints.backend import ConstraintOutput
-from vllm_gr.ops.cuda.onela_conv import onela_conv1d
+from vllm_gr.ops.cuda.onela_conv import (
+    _onela_conv1d_bound,
+    _select_conv_tiling,
+    onela_conv1d,
+)
 from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
 from vllm_gr.v1.beam.dynamic_width import DynamicBeamState
 
@@ -51,8 +55,10 @@ def _native(
         (2, 4, 8),
         (3, 8, 4),
         (4, 11, 11),
+        (4, 65, 65),
         (5, 1, 1),
         (6, 20, 32),
+        (0, 1024, 1024),
     ],
 )
 def test_native_window(steps: int, width: int, capacity: int) -> None:
@@ -178,3 +184,87 @@ def test_reject_malformed_inputs() -> None:
     for bad in (slots.float(), slots.cpu(), slots.expand(2), slots.view(1, 1)):
         with pytest.raises(ValueError, match="prompt slots"):
             onela_conv1d(raw, weight, None, tail, log, path, active, prompt_slots=bad)
+
+
+def test_conv_tiling_and_fused_raw_append_guards() -> None:
+    """Exercise multi-beam conv tiling and fused raw-history append edge cases."""
+    assert _select_conv_tiling(20, 20, 6144) == (256, 1)
+    assert _select_conv_tiling(128, 128, 6144) == (512, 4)
+    assert _select_conv_tiling(2048, 256, 8192) == (512, 8)
+    assert _select_conv_tiling(128, 128, 320) == (256, 1)
+
+    torch.manual_seed(311)
+    batch, width, capacity, channels = 2, 65, 65, 6144
+    rows = batch * width
+    raw = _rand(rows, channels + 128)[:, :channels]
+    weight = _rand(channels, 4)
+    bias = _rand(channels)
+    tail = _rand(3, 3, channels).transpose(1, 2)
+    log = torch.full((5, batch, capacity, channels), 17, device="cuda", dtype=torch.bfloat16)
+    log[:4].normal_()
+    # Step 4 with limit 5 exercises validation of ancestor t=0 (outside the 3-tap window).
+    paths = torch.zeros((batch, width, 5), device="cuda", dtype=torch.int64)
+    paths[0, 1, 0] = -1  # Invalid ancestor earlier than steps - 3: conv valid, append skipped.
+    paths[0, 2, 3] = capacity  # Invalid ancestor inside conv window: conv NaN, append skipped.
+    paths[1, 1, 0] = 2**32 + 1  # Large int64 invalid ancestor: append skipped.
+    active = torch.ones((batch, width), device="cuda", dtype=torch.bool)
+    active[:, 0] = False
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    progress = torch.tensor([4, 5], device="cuda", dtype=torch.int32)
+
+    expected = onela_conv1d(
+        raw, weight, bias, tail, log[:4], paths[:, :, :4], active, prompt_slots=slots
+    )
+    actual = _onela_conv1d_bound(
+        raw,
+        weight,
+        bias,
+        tail,
+        log,
+        paths,
+        active,
+        prompt_slots=slots,
+        progress=progress,
+        append_raw=True,
+    )
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    # Inactive rows and rows with any invalid ancestor must not touch log[4].
+    assert (log[4, :, 0] == 17).all()
+    assert (log[4, 0, 1:3] == 17).all()
+    assert (log[4, 1, 1] == 17).all()
+    assert torch.equal(log[4, 0, 3:], raw.view(batch, width, channels)[0, 3:])
+    assert torch.equal(log[4, 1, 2:], raw.view(batch, width, channels)[1, 2:])
+
+    # Invalid prompt slot at steps >= 3 still produces conv output from log but never appends.
+    log[4].fill_(17)
+    bad_slots = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
+    actual_bad_slot = _onela_conv1d_bound(
+        raw,
+        weight,
+        bias,
+        tail,
+        log,
+        paths,
+        active,
+        prompt_slots=bad_slots,
+        progress=progress,
+        append_raw=True,
+    )
+    assert torch.equal(actual_bad_slot.view(torch.uint8), expected.view(torch.uint8))
+    assert (log[4] == 17).all()
+
+    # Terminal step (steps == limit) must not overwrite log[4].
+    progress[1] = 4
+    _onela_conv1d_bound(
+        raw,
+        weight,
+        bias,
+        tail,
+        log,
+        paths,
+        active,
+        prompt_slots=slots,
+        progress=progress,
+        append_raw=True,
+    )
+    assert (log[4] == 17).all()

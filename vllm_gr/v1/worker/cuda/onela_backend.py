@@ -193,6 +193,7 @@ class OneLALayer:
                 active,
                 prompt_slots=self.prompt_slots,
                 progress=self.progress,
+                append_raw=True,
             )
             _onela_gdn_decode_bound(
                 self.state,
@@ -208,6 +209,7 @@ class OneLALayer:
                 core_attn_out,
                 prompt_slots=self.prompt_slots,
                 progress=self.progress,
+                copy_raw=False,
             )
         self.pending = None
 
