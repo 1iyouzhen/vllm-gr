@@ -21,9 +21,11 @@ def _onela_conv_kernel(
     Out,
     batch,
     width,
+    beams_per_req,
     capacity,
     Progress,
     depth,
+    slots,
     stride_raw,
     stride_weight_c,
     stride_weight_t,
@@ -36,55 +38,132 @@ def _onela_conv_kernel(
     stride_active_b,
     CHANNELS: tl.constexpr,
     BLOCK: tl.constexpr,
+    BM: tl.constexpr,
+    APPEND_RAW: tl.constexpr,
 ):
     # Promote before multiplying by strides, including for large storage views.
-    row = tl.program_id(0).to(tl.int64)
-    request = row // width
-    beam = row % width
-    c = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    pid0 = tl.program_id(0)
+    request = (pid0 // beams_per_req).to(tl.int64)
+    beam_base = (pid0 % beams_per_req) * BM
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    c64 = c.to(tl.int64)
     mask = c < CHANNELS
-    dst = Out + row * CHANNELS + c
-    if not tl.load(Active + request * stride_active_b + beam):
-        tl.store(dst, 0.0, mask=mask)
-        return
 
     # The standalone API passes the live path depth. Beam forward reuses
     # fixed-capacity views and reads the current depth from device storage.
     steps = depth if Progress is None else tl.load(Progress)
+    limit = slots if Progress is None else tl.load(Progress + 1)
     slot = tl.load(PromptSlots + request).to(tl.int64)
-    if (steps < 0) | (steps > depth) | ((steps < 3) & ((slot <= 0) | (slot >= num_slots))):
-        tl.store(dst, float("nan"), mask=mask)
+    s64 = tl.cast(steps, tl.int64)
+    width64 = tl.cast(width, tl.int64)
+    stride_raw64 = tl.cast(stride_raw, tl.int64)
+    stride_path_b64 = tl.cast(stride_path_b, tl.int64)
+    stride_path_w64 = tl.cast(stride_path_w, tl.int64)
+    stride_path_t64 = tl.cast(stride_path_t, tl.int64)
+    stride_active_b64 = tl.cast(stride_active_b, tl.int64)
+    bad_global = (steps < 0) | (steps > depth) | ((steps < 3) & ((slot <= 0) | (slot >= num_slots)))
+    if bad_global:
+        for m in tl.static_range(BM):
+            beam = beam_base + m
+            if beam < width:
+                row = request * width64 + beam
+                active = tl.load(Active + request * stride_active_b64 + beam)
+                tl.store(Out + row * CHANNELS + c, float("nan") if active else 0.0, mask=mask)
         return
-    if Bias is None:
-        acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    else:
-        acc = tl.load(Bias + c, mask, other=0.0).to(tl.float32)
-    weights = Weight + c * stride_weight_c
+
+    weights = Weight + c64 * stride_weight_c
     weight_step = tl.cast(stride_weight_t, tl.int64)
-    path = Ancestors + request * stride_path_b + beam * stride_path_w
+    w0 = tl.load(weights, mask, other=0.0)
+    w1 = tl.load(weights + weight_step, mask, other=0.0)
+    w2 = tl.load(weights + 2 * weight_step, mask, other=0.0)
+    w3 = tl.load(weights + 3 * weight_step, mask, other=0.0)
 
-    # Only the last three ancestors can contribute. Earlier Decode frames
-    # retain their physical capacity even when selection changes the width.
-    for tap in tl.static_range(3):
-        step = tl.cast(steps, tl.int64) + tap - 3
-        if step < 0:
-            src = Tail + slot * stride_tail_b + c * stride_tail_c
-            src += (step + 3) * stride_tail_t
-        else:
-            parent = tl.load(path + step * stride_path_t)
-            if (parent < 0) | (parent >= capacity):
-                tl.store(dst, float("nan"), mask=mask)
-                return
-            record = (step * batch + request) * capacity + parent
-            src = Log + record * CHANNELS + c
-        x = tl.load(src, mask, other=0.0)
-        w = tl.load(weights + tap * weight_step, mask, other=0.0)
-        # Match vLLM causal_conv1d_update: BF16 products, FP32 sum and SiLU.
-        acc += x * w
+    if Bias is None:
+        base_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    else:
+        base_acc = tl.load(Bias + c, mask, other=0.0).to(tl.float32)
 
-    current = tl.load(Raw + row * stride_raw + c, mask, other=0.0)
-    acc += current * tl.load(weights + 3 * weight_step, mask, other=0.0)
-    tl.store(dst, (acc / (1 + tl.exp(-acc))).to(tl.bfloat16), mask=mask)
+    # All BM sibling beams in this CTA belong to the same request and share
+    # weights plus any prompt tail taps (steps < 3). Accumulate shared taps once
+    # in the exact same BF16-product -> FP32-sum order as causal_conv1d_update.
+    tail_c = Tail + slot * stride_tail_b + c64 * stride_tail_c
+    has_t0 = s64 >= 3
+    has_t1 = s64 >= 2
+    has_t2 = s64 >= 1
+    if not has_t0:
+        base_acc += tl.load(tail_c + s64 * stride_tail_t, mask, other=0.0) * w0
+    if not has_t1:
+        base_acc += tl.load(tail_c + (s64 + 1) * stride_tail_t, mask, other=0.0) * w1
+    if not has_t2:
+        base_acc += tl.load(tail_c + (s64 + 2) * stride_tail_t, mask, other=0.0) * w2
+
+    can_append_global = APPEND_RAW and (steps < limit) & (limit <= slots) & (slot > 0) & (
+        slot < num_slots
+    )
+    batch64 = tl.cast(batch, tl.int64)
+    cap64 = tl.cast(capacity, tl.int64)
+    for m in tl.static_range(BM):
+        beam = beam_base + m
+        if beam < width:
+            row = request * width64 + beam
+            dst = Out + row * CHANNELS + c
+            if not tl.load(Active + request * stride_active_b64 + beam):
+                tl.store(dst, 0.0, mask=mask)
+            else:
+                path = Ancestors + request * stride_path_b64 + beam * stride_path_w64
+                acc = base_acc
+                valid_conv = tl.full((), True, tl.int1)
+                # Only the last three ancestors can contribute. Earlier Decode frames
+                # retain their physical capacity even when selection changes the width.
+                if has_t0:
+                    p0 = tl.load(path + (s64 - 3) * stride_path_t64)
+                    ok0 = (p0 >= 0) & (p0 < capacity)
+                    valid_conv = valid_conv & ok0
+                    rec0 = ((s64 - 3) * batch64 + request) * cap64 + tl.where(ok0, p0, 0).to(
+                        tl.int64
+                    )
+                    acc += tl.load(Log + rec0 * CHANNELS + c, mask & ok0, other=0.0) * w0
+                if has_t1:
+                    p1 = tl.load(path + (s64 - 2) * stride_path_t64)
+                    ok1 = (p1 >= 0) & (p1 < capacity)
+                    valid_conv = valid_conv & ok1
+                    rec1 = ((s64 - 2) * batch64 + request) * cap64 + tl.where(ok1, p1, 0).to(
+                        tl.int64
+                    )
+                    acc += tl.load(Log + rec1 * CHANNELS + c, mask & ok1, other=0.0) * w1
+                if has_t2:
+                    p2 = tl.load(path + (s64 - 1) * stride_path_t64)
+                    ok2 = (p2 >= 0) & (p2 < capacity)
+                    valid_conv = valid_conv & ok2
+                    rec2 = ((s64 - 1) * batch64 + request) * cap64 + tl.where(ok2, p2, 0).to(
+                        tl.int64
+                    )
+                    acc += tl.load(Log + rec2 * CHANNELS + c, mask & ok2, other=0.0) * w2
+                if not valid_conv:
+                    tl.store(dst, float("nan"), mask=mask)
+                else:
+                    current = tl.load(Raw + row * stride_raw64 + c, mask, other=0.0)
+                    acc += current * w3
+                    tl.store(dst, (acc / (1 + tl.exp(-acc))).to(tl.bfloat16), mask=mask)
+                    if APPEND_RAW:
+                        if can_append_global & (beam < capacity):
+                            # Match OneLA GDN's full-path validation before appending raw history.
+                            valid_all = valid_conv
+                            if steps > 3:
+                                for t in tl.range(steps - 3, num_stages=1):
+                                    anc = tl.load(path + tl.cast(t, tl.int64) * stride_path_t64)
+                                    valid_all = valid_all & (anc >= 0) & (anc < capacity)
+                            if valid_all:
+                                target = (s64 * batch64 + request) * cap64 + beam
+                                tl.store(Log + target * CHANNELS + c, current, mask=mask)
+
+
+def _select_conv_tiling(rows: int, width: int, channels: int) -> tuple[int, int]:
+    """Choose channel block width and sibling beams per CTA for OneLA conv1d."""
+    if rows <= 64 or width < 4 or channels < 512:
+        return 256, 1
+    bm = 8 if rows >= 2048 and width >= 8 else 4
+    return 512, bm
 
 
 def onela_conv1d(
@@ -163,12 +242,13 @@ def _onela_conv1d_bound(
     *,
     prompt_slots: torch.Tensor,
     progress: torch.Tensor | None = None,
+    append_raw: bool = False,
 ) -> torch.Tensor:
     """Check live inputs and launch with validated storage on the current device."""
     device = tail.device
     batch, width, steps = ancestors.shape
     # Bound layers reuse the entire log. Only the resolved path prefix is readable.
-    capacity, channels = raw_history.size(2), raw_history.size(3)
+    slots, capacity, channels = raw_history.size(0), raw_history.size(2), raw_history.size(3)
     if (
         raw.device != device
         or weight.device != device
@@ -191,8 +271,10 @@ def _onela_conv1d_bound(
         raise ValueError("Invalid OneLA convolution strides")
 
     out = raw.new_empty(raw.shape)
-    block = 256
-    _onela_conv_kernel[(batch * width, triton.cdiv(channels, block))](
+    rows = batch * width
+    block, bm = _select_conv_tiling(rows, width, channels)
+    beams_per_req = triton.cdiv(width, bm)
+    _onela_conv_kernel[(batch * beams_per_req, triton.cdiv(channels, block))](
         raw,
         weight,
         bias,
@@ -205,9 +287,11 @@ def _onela_conv1d_bound(
         out,
         batch,
         width,
+        beams_per_req,
         capacity,
         progress,
         steps,
+        slots,
         raw.stride(0),
         *weight.stride(),
         *tail.stride(),
@@ -215,5 +299,8 @@ def _onela_conv1d_bound(
         active.stride(0),
         CHANNELS=channels,
         BLOCK=block,
+        BM=bm,
+        APPEND_RAW=append_raw,
+        num_warps=4,
     )
     return out

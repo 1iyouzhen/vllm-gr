@@ -117,6 +117,8 @@ def test_decode_uses_the_convolution_weight_bound_during_forward(
     assert conv.call_args.args[1].data_ptr() == layer.conv1d.weight.data_ptr()
     assert conv.call_args.args[4] is proxy.records.raw
     assert conv.call_args.kwargs["progress"] is gdn.call_args.kwargs["progress"] is storage.progress
+    assert conv.call_args.kwargs["append_raw"] is True
+    assert gdn.call_args.kwargs["copy_raw"] is False
     with pytest.raises(RuntimeError, match="no pending"):
         proxy._forward_core(x, x, x, x)
 
